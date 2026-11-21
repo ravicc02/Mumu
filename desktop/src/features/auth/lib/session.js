@@ -13,8 +13,8 @@ export function gateRequired(state) {
 
 export function accountSummary(state) {
   if (state?.status === "signed-in" && state.user) return { title: state.user.email, detail: "已登录", signedIn: true };
-  if (state?.status === "guest") return { title: "游客", detail: "未登录，数据仅保存在本机", signedIn: false };
-  if (state?.status === "waiting") return { title: "等待授权", detail: "请在浏览器中完成登录", signedIn: false };
+  if (state?.status === "guest") return { title: "游客", detail: "", signedIn: false };
+  if (state?.status === "waiting") return { title: "等待授权", detail: "", signedIn: false };
   return { title: "未登录", detail: "", signedIn: false };
 }
 

@@ -72,7 +72,7 @@ with sync_playwright() as p:
         page.add_init_script(BRIDGE)
         page.add_init_script(f"localStorage.setItem('studio:account',JSON.stringify('demo'));localStorage.setItem('mumu:auto-check-updates','false');localStorage.setItem('studio:appearance',JSON.stringify({{theme:'{theme}'}}));")
         page.goto(URL)
-        gate = page.get_by_role('dialog', name='欢迎使用 Mumu')
+        gate = page.get_by_role('dialog', name='Mumu', exact=True)
         gate.wait_for(timeout=30000)
         assert inert(page), '登录门打开时工作区必须不可操作'
         assert page.get_by_role('button', name='登录', exact=True).is_visible()
@@ -127,6 +127,6 @@ with sync_playwright() as p:
     page.add_init_script("localStorage.setItem('studio:account',JSON.stringify('demo'));localStorage.setItem('mumu:auto-check-updates','false');")
     page.goto(URL)
     page.locator('.app-shell').wait_for(state='visible', timeout=30000)
-    assert page.get_by_role('dialog', name='欢迎使用 Mumu').count() == 0
+    assert page.get_by_role('dialog', name='Mumu', exact=True).count() == 0
     print(json.dumps({'passed': True, 'themes': ['light', 'dark']}, ensure_ascii=False))
     browser.close()

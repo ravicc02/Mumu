@@ -18,10 +18,9 @@
   .shot--hero { margin-top: clamp(40px, 6vw, 80px); border-end-start-radius: 0; border-end-end-radius: 0; box-shadow: var(--ds-elevation-300); }
 
   .platforms { margin-top: var(--section-gap); padding-block: clamp(40px, 5vw, 64px); background: var(--ds-surface-300); }
-  .platforms-head { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) auto; gap: 8px 64px; align-items: end; }
+  .platforms-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
   .platforms-head h2 { font-size: var(--text-title); }
-  .platforms-head p { color: var(--ds-text-secondary); font-size: var(--text-small); max-width: 36em; }
-  .marquee { --gap: 16px; position: relative; margin-top: 40px; overflow: hidden; mask-image: linear-gradient(90deg, transparent, #000 6%, #000 94%, transparent); }
+    .marquee { --gap: 16px; position: relative; margin-top: 40px; overflow: hidden; mask-image: linear-gradient(90deg, transparent, #000 6%, #000 94%, transparent); }
   .marquee-track { display: flex; gap: var(--gap); width: max-content; padding-inline-end: var(--gap); animation: marquee 48s linear infinite; }
   .marquee:hover .marquee-track, .marquee:focus-within .marquee-track, .marquee[data-paused] .marquee-track { animation-play-state: paused; }
   .platform { display: flex; align-items: center; gap: 14px; min-width: 248px; padding: 14px 20px 14px 16px; border-radius: var(--ds-radius-lg); background: var(--ds-surface-100); box-shadow: var(--ds-elevation-100); }
@@ -53,7 +52,6 @@
   .feature-stack-head > p { color: var(--ds-text-secondary); }
 
   .states { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 32px clamp(32px, 6vw, 96px); margin-top: var(--section-gap); align-items: start; }
-  .states-lead p { margin-top: 16px; color: var(--ds-text-secondary); max-width: 30em; }
   .state-list > div { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 18px 0; box-shadow: 0 -.5px 0 var(--ds-border); }
   .state-list > div:last-child { box-shadow: 0 -.5px 0 var(--ds-border), 0 .5px 0 var(--ds-border); }
   .state-list dt { display: flex; align-items: center; gap: 10px; font-weight: 600; }
@@ -63,13 +61,14 @@
   .dot--neutral { background: color-mix(in srgb, var(--ds-text-primary) 45%, transparent); } .dot--muted { background: color-mix(in srgb, var(--ds-text-primary) 25%, transparent); } .dot--success { background: var(--ds-success); }
 
   .local { margin-top: var(--section-gap); }
-  .local-list { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 0; margin-top: 40px; }
+  .local-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; margin-top: 40px; }
   .local-list li { padding: 24px 32px 8px 0; box-shadow: 0 -.5px 0 var(--ds-border); }
   .local-list li + li { padding-inline-start: 32px; box-shadow: 0 -.5px 0 var(--ds-border), -.5px 0 0 var(--ds-border); }
   .local-list h3 { font-size: 1.25rem; letter-spacing: -.01em; }
   .local-list p { margin-top: 10px; color: var(--ds-text-secondary); }
   .closing { margin-top: var(--section-gap); }
-  .closing .hero-actions { justify-self: start; margin-top: 28px; }
+  .closing { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 24px; }
+  .closing .button, .hero-actions .button { min-height: 52px; padding-inline: 28px; font-size: 1rem; }
 }
 
 /* 滚动落定：原生滚动时间轴，不支持的浏览器直接显示最终状态。 */

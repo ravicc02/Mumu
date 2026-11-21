@@ -13,14 +13,12 @@
   var invalid = document.querySelector("[data-state=invalid]");
   var done = document.querySelector("[data-state=done]");
   var title = document.querySelector("[data-login-title]");
-  var lead = document.querySelector("[data-login-lead]");
   if (!valid) {
     invalid.hidden = false;
-    title.textContent = "需要从应用登录";
-    lead.textContent = "登录页不对外提供入口，请从 Mumu 应用发起。";
     return;
   }
   form.hidden = false;
+  form.elements.email.focus();
 
   var mode = "login";
   var emailInput = form.elements.email, passwordInput = form.elements.password;
@@ -49,6 +47,13 @@
   }
   form.querySelectorAll("[data-mode]").forEach(function (button) {
     button.addEventListener("click", function () { setMode(button.dataset.mode); });
+  });
+
+  emailInput.addEventListener("blur", function () {
+    if (emailInput.value.trim() && !/^[^@\s]+@[^@\s]+\.[^@\s.]{2,}$/.test(emailInput.value.trim())) setError("email", "请输入有效的邮箱地址");
+  });
+  [emailInput, passwordInput].forEach(function (input) {
+    input.addEventListener("input", function () { if (input.getAttribute("aria-invalid")) setError(input.name, ""); formError.hidden = true; });
   });
 
   var reveal = form.querySelector("[data-toggle-password]");
@@ -97,9 +102,11 @@
         formError.textContent = "授权响应无效，请回到应用重新登录。"; formError.hidden = false; busy(false); return;
       }
       form.hidden = true; done.hidden = false;
-      title.textContent = "授权完成";
-      lead.textContent = "已验证 " + (result.data.email || "你的账号") + "。";
-      done.focus && done.setAttribute("tabindex", "-1");
+      title.textContent = "已登录";
+      done.querySelector("[data-done-text]").textContent = (result.data.email || "你的账号") + "，正在返回 Mumu。";
+      done.focus();
+      // 浏览器一般立即跳走；仍停在此页说明没能唤起应用，再给出下一步。
+      setTimeout(function () { done.querySelector("[data-done-hint]").hidden = false; }, 5000);
       location.replace(target);
     }).catch(function () {
       formError.textContent = "无法连接服务器，请检查网络后重试。"; formError.hidden = false; busy(false);

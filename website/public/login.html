@@ -33,23 +33,20 @@
 
   <main id="main" class="login-main wrap">
     <div class="login-aside">
-      <p class="eyebrow">Mumu 桌面应用</p>
       <h1 data-login-title>登录</h1>
-      <p class="lead" data-login-lead>验证后会自动回到 Mumu 应用，并同步登录状态。</p>
     </div>
 
     <section class="login-panel" aria-label="登录表单">
-      <!-- 没有应用发起的请求时，说明如何进入此页 -->
       <div class="login-state" data-state="invalid" hidden>
-        <h2>请从 Mumu 应用发起登录</h2>
-        <p>此页面只接受桌面应用的登录请求。打开 Mumu，在启动页选择“登录”即可跳转到这里。</p>
-        <a class="button button--secondary" href="/download">还没有安装？前往下载</a>
+        <h2>请从 Mumu 应用登录</h2>
+        <p>在应用启动页选择“登录”。</p>
+        <a class="button button--secondary" href="/download">下载 Mumu</a>
       </div>
 
-      <div class="login-state" data-state="done" hidden>
+      <div class="login-state" data-state="done" hidden tabindex="-1">
         <h2>授权完成</h2>
         <p data-done-text>正在返回 Mumu。</p>
-        <p class="hint">如果应用没有响应，可以关闭此页面，回到 Mumu 重新选择“登录”。</p>
+        <p class="hint" data-done-hint hidden>没有回到应用？回到 Mumu，重新点“登录”。</p>
       </div>
 
       <form class="login-form" data-state="form" novalidate hidden>

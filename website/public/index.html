@@ -28,8 +28,8 @@
     <div class="wrap">
       <a class="brand" href="/" aria-label="Mumu 首页"><img src="/assets/img/mumu-64.png" width="32" height="32" alt=""><span>Mumu</span></a>
       <nav class="site-nav" aria-label="主导航">
-        <a href="/#features">功能</a>
         <a href="/#platforms">平台</a>
+        <a href="/#features">功能</a>
         <a href="/download">下载</a>
       </nav>
       <div class="header-tools">
@@ -47,28 +47,23 @@
 
   <main id="main">
     <section class="hero wrap" aria-labelledby="hero-title">
-      <p class="eyebrow">开源桌面应用 · Windows · Linux</p>
       <h1 id="hero-title"><span>学习任务，</span><span>交给 Mumu。</span></h1>
       <div class="hero-lower">
-        <p class="lead">作业、网课、签到，在同一个本地工作区里执行。多平台，多账号，每个任务独立运行；标记为完成，必须有平台给出的凭据。</p>
+        <p class="lead">作业、网课、签到，在一个本地工作区里完成。</p>
         <div class="hero-actions">
-          <a class="button button--primary" href="/download">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>下载 Mumu
-          </a>
-          <a class="button button--secondary" href="#features">看看它做什么</a>
+          <a class="button button--primary" href="/download" data-download-cta>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg><span data-cta-label>下载 Mumu</span></a>
         </div>
       </div>
       <figure class="shot shot--hero" data-settle>
         <img class="shot-light" src="/assets/img/shot-assignments.webp" width="1440" height="900" alt="Mumu 作业页：按课程列出可处理的作业，每行提供执行、查看与重新采集">
         <img class="shot-dark" src="/assets/img/shot-assignments-dark.webp" width="1440" height="900" alt="" aria-hidden="true">
-        <figcaption class="visually-hidden">界面截图使用演示数据。</figcaption>
       </figure>
     </section>
 
     <section class="platforms" id="platforms" aria-labelledby="platforms-title">
       <div class="wrap platforms-head">
         <h2 id="platforms-title">已适配 7 个学习平台</h2>
-        <p>每个平台按各自支持的能力开放入口：作业、网课、签到逐项校验，未知能力默认关闭。</p>
         <button class="icon-button marquee-toggle" type="button" aria-pressed="false" aria-label="暂停平台轮播" data-marquee-toggle>
           <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
           <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L8.5 4.64A1 1 0 0 0 7 5.5Z"/></svg>
@@ -88,16 +83,12 @@
     </section>
 
     <section class="features" id="features" aria-labelledby="features-title">
-      <div class="wrap section-head">
-        <h2 id="features-title">三类任务，一个工作区</h2>
-      </div>
+      <h2 id="features-title" class="visually-hidden">功能</h2>
 
       <article class="feature feature--bleed" aria-labelledby="f-assign">
         <div class="feature-copy">
-          <span class="feature-index mono" aria-hidden="true">01</span>
           <h3 id="f-assign">作业</h3>
-          <p>采集课程里的作业，逐份提取题目，由模型生成答案，再用确定性的方式写入页面并核验。填写后默认暂存，并核对平台的反馈。</p>
-          <p class="note">提交结果未知时先核对平台，整份作业一次性提交的平台不会自动重提。</p>
+          <p>采集作业，提取题目，生成答案并写入页面，核对平台反馈后再提交。</p>
         </div>
         <figure class="shot" data-settle>
           <img class="shot-light" src="/assets/img/shot-assignments.webp" width="1440" height="900" loading="lazy" alt="作业列表按课程分组，每份作业可单独执行或批量执行">
@@ -111,20 +102,17 @@
           <img class="shot-dark" src="/assets/img/shot-learning-dark.webp" width="1440" height="900" loading="lazy" alt="" aria-hidden="true">
         </figure>
         <div class="feature-copy">
-          <span class="feature-index mono" aria-hidden="true">02</span>
           <h3 id="f-learn">网课</h3>
-          <p>选择课程后执行，右侧实时显示任务浏览器与执行日志。章节题目和自动提交可在设置里分别开关。</p>
-          <p class="note">只有取得平台的进度凭据，网课才会标记为已完成。</p>
+          <p>选择课程后执行，实时查看任务浏览器与日志。</p>
         </div>
       </article>
 
       <article class="feature feature--stack" aria-labelledby="f-sign">
         <div class="wrap feature-stack-head">
           <div class="feature-copy">
-            <span class="feature-index mono" aria-hidden="true">03</span>
             <h3 id="f-sign">签到</h3>
           </div>
-          <p>为学习通账号创建扫码签到链接并按分组管理，也可以让 Mumu 自动扫描活动并签到。扫码页面通过你自己的中继域名分享。</p>
+          <p>创建扫码签到链接并分组管理，或让 Mumu 自动扫描签到。</p>
         </div>
         <div class="wrap">
           <figure class="shot" data-settle>
@@ -136,10 +124,7 @@
     </section>
 
     <section class="states wrap" aria-labelledby="states-title">
-      <div class="states-lead">
-        <h2 id="states-title">状态不靠猜，完成要有凭据。</h2>
-        <p>模型自报成功、页面截图存在、部分题目已填写，都不算完成。每个任务只会落在下面六种状态之一，并保留原因与下一步。</p>
-      </div>
+      <h2 id="states-title">状态不靠猜，完成要有凭据。</h2>
       <dl class="state-list">
         <div><dt><i class="dot dot--accent"></i>进行中</dt><dd>排队、初始化、执行、停止中的具体阶段都可区分。</dd></div>
         <div><dt><i class="dot dot--warning"></i>待介入</dt><dd>已填写待审核，或有明确的人工处理事项。</dd></div>
@@ -153,18 +138,14 @@
     <section class="local wrap" aria-labelledby="local-title">
       <h2 id="local-title">运行在你的电脑上</h2>
       <ul class="local-list">
-        <li><h3>数据留在本机</h3><p>账号授权、浏览器 Profile 与任务记录保存在本机的 .mumu 目录。</p></li>
-        <li><h3>每个任务独立浏览器</h3><p>任务使用各自的浏览器窗口和账号授权快照，作业、网课与查看画面互不争抢。</p></li>
-        <li><h3>源码公开</h3><p>项目以 MIT 许可证开源，欢迎在 GitHub 查看实现、提交反馈。</p></li>
+        <li><h3>数据留在本机</h3><p>账号授权、浏览器 Profile 与任务记录保存在本机 .mumu 目录。</p></li>
+        <li><h3>任务独立浏览器</h3><p>每个任务使用自己的窗口与授权快照，互不争抢。</p></li>
       </ul>
     </section>
 
     <section class="closing wrap" aria-labelledby="closing-title">
-      <h2 id="closing-title">下载 Mumu，开始整理你的任务。</h2>
-      <div class="hero-actions">
-        <a class="button button--primary" href="/download">前往下载</a>
-        <a class="button button--secondary" href="https://github.com/ravicc02/Mumu" target="_blank" rel="noopener noreferrer">在 GitHub 查看</a>
-      </div>
+      <h2 id="closing-title">下载 Mumu</h2>
+      <a class="button button--primary" href="/download" data-download-cta><span data-cta-label>前往下载</span></a>
     </section>
   </main>
 
