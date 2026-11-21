@@ -1,0 +1,24 @@
+[Unit]
+Description=Mumu website and login service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mumu-site
+Group=mumu-site
+WorkingDirectory=/opt/mumu-site/website
+Environment=MUMU_SITE_DB=/var/lib/mumu-site/site.sqlite3
+Environment=MUMU_SITE_TRUST_PROXY=1
+ExecStart=/opt/mumu-site/venv/bin/python run_site.py --host 127.0.0.1 --port 8890
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mumu-site
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

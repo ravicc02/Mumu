@@ -1,0 +1,28 @@
+@layer pages {
+  .dl-hero { padding-block: clamp(48px, 7vw, 104px) 0; }
+  .dl-hero h1 { margin-top: 20px; font-size: var(--text-display); font-weight: 700; letter-spacing: -.045em; line-height: 1.02; }
+  .dl-hero .lead { margin-top: 24px; }
+  .dl-grid { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 24px; margin-top: clamp(40px, 6vw, 72px); }
+  .dl-card { display: flex; flex-direction: column; gap: 24px; padding: clamp(24px, 3vw, 40px); border-radius: var(--ds-radius-xl); background: var(--ds-surface-100); box-shadow: var(--ds-elevation-200); }
+  @supports (corner-shape: superellipse(1.5)) { .dl-card { corner-shape: superellipse(1.5); border-radius: 32px; } }
+  .dl-card header { display: flex; align-items: center; gap: 16px; }
+  .dl-card header > svg { width: 40px; height: 40px; flex: none; color: var(--ds-brand-primary); }
+  .dl-card h2 { display: flex; align-items: center; gap: 10px; font-size: 1.75rem; letter-spacing: -.02em; }
+  .dl-card header p { color: var(--ds-text-secondary); font-size: var(--text-small); }
+  .dl-card .button { align-self: flex-start; min-height: 52px; padding-inline: 28px; font-size: 1rem; }
+  .dl-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .dl-file { margin-top: auto; padding-top: 20px; box-shadow: 0 -.5px 0 var(--ds-border); color: var(--ds-text-secondary); font-size: var(--text-micro); overflow-wrap: anywhere; }
+  .dl-notes { margin-top: var(--section-gap); }
+  .dl-notes h2 { font-size: var(--text-title); }
+  .dl-notes ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); counter-reset: step; margin-top: 40px; }
+  .dl-notes li { counter-increment: step; padding: 24px 32px 8px 0; box-shadow: 0 -.5px 0 var(--ds-border); }
+  .dl-notes li + li { padding-inline-start: 32px; box-shadow: 0 -.5px 0 var(--ds-border), -.5px 0 0 var(--ds-border); }
+  .dl-notes li::before { content: "0" counter(step); display: block; margin-bottom: 12px; color: var(--ds-brand-primary); font: 600 var(--text-small)/1 var(--ds-font-mono); letter-spacing: .08em; }
+  .dl-notes h3 { font-size: 1.25rem; letter-spacing: -.01em; }
+  .dl-notes p { margin-top: 10px; color: var(--ds-text-secondary); }
+  .dl-notes a { color: var(--ds-brand-primary); text-underline-offset: 3px; }
+}
+@media (max-width: 860px) {
+  .dl-grid, .dl-notes ol { grid-template-columns: minmax(0, 1fr); }
+  .dl-notes li + li { padding-inline-start: 0; box-shadow: 0 -.5px 0 var(--ds-border); }
+}

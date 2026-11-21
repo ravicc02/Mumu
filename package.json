@@ -26,6 +26,8 @@
     "release:draft": "node scripts/github-release.mjs draft",
     "release:publish": "node scripts/github-release.mjs publish",
     "test:backend": "node scripts/test-backend.mjs",
+    "test:website": "python -m unittest discover -s website/test -v",
+    "site": "python website/run_site.py",
     "accept:capacity": "python scripts/accept_agent_capacity.py",
     "accept:weixin": "python scripts/accept_weixin_longpoll.py",
     "desktop:dev": "npm --prefix desktop run dev",

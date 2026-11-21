@@ -1,9 +1,13 @@
 <script setup>
 import { computed, ref, watch } from "vue";
-import { Camera, Check, LoaderCircle, Save, Trash2 } from "@lucide/vue";
+import { Camera, Check, LoaderCircle, LogIn, LogOut, Save, Trash2 } from "@lucide/vue";
+import { accountSummary } from "../../auth/lib/session.js";
 import AvatarCropper from "./AvatarCropper.vue";
 import LocalProfileAvatar from "./LocalProfileAvatar.vue";
-const props = defineProps({ profile: { type:Object, required:true }, saveProfile: { type:Function, required:true } });
+const props = defineProps({ profile: { type:Object, required:true }, saveProfile: { type:Function, required:true }, auth: { type:Object, default:null } });
+const emit = defineEmits(["auth-login", "auth-cancel", "auth-logout"]);
+const summary = computed(() => accountSummary(props.auth?.state));
+const waiting = computed(() => props.auth?.state?.status === "waiting");
 const draft=ref({...props.profile}), saving=ref(false), error=ref(""), message=ref(""), fileInput=ref(null);
 const cropOpen=ref(false), cropFile=ref(null);
 const dirty=computed(()=>JSON.stringify(draft.value)!==JSON.stringify(props.profile));
@@ -36,13 +40,36 @@ async function save() {
 <template>
   <div class="local-account-settings-shell">
     <form class="local-account-settings" @submit.prevent="save">
+      <section v-if="auth?.available" class="web-account settings-card" aria-labelledby="web-account-title">
+        <header class="settings-card-heading">
+          <span class="settings-card-index">01</span>
+          <div class="settings-card-title"><h3 id="web-account-title">Mumu 账号</h3></div>
+        </header>
+        <div class="settings-card-body padded web-account-body">
+          <div class="web-account-identity" role="status">
+            <strong>{{ summary.title }}</strong>
+            <span v-if="summary.detail">{{ summary.detail }}</span>
+          </div>
+          <div class="web-account-actions">
+            <button v-if="summary.signedIn" class="button light" type="button" :disabled="auth.busy" @click="emit('auth-logout')"><LogOut :size="15" />退出登录</button>
+            <template v-else-if="waiting">
+              <button class="button dark" type="button" disabled><LoaderCircle class="spinning" :size="15" />等待浏览器授权</button>
+              <button class="button light" type="button" @click="emit('auth-cancel')">取消</button>
+            </template>
+            <button v-else class="button dark" type="button" :disabled="auth.busy" @click="emit('auth-login')"><LogIn :size="15" />登录</button>
+          </div>
+          <p v-if="auth.error" class="validation-error" role="alert">{{ auth.error }}</p>
+          <p v-else-if="summary.signedIn && auth.state?.persistent === false" class="web-account-note">当前系统无法加密保存登录凭据，关闭应用后需要重新登录。</p>
+        </div>
+      </section>
+
       <section class="local-profile-summary settings-card">
         <div class="local-profile-identity">
           <span class="profile-avatar-frame">
             <LocalProfileAvatar :profile="draft" :size="88" />
           </span>
           <div class="local-profile-copy">
-            <span class="local-profile-kicker">本地账户</span>
+            <span class="local-profile-kicker">本地资料</span>
             <strong>{{ draft.nickname || '未设置昵称' }}</strong>
           </div>
         </div>
@@ -59,7 +86,7 @@ async function save() {
 
       <section class="local-profile-editor settings-card">
         <header class="settings-card-heading">
-          <span class="settings-card-index">01</span>
+          <span class="settings-card-index">{{ auth?.available ? "02" : "01" }}</span>
           <div class="settings-card-title">
             <h3>显示资料</h3>
           </div>
@@ -69,10 +96,6 @@ async function save() {
             <label class="settings-field">
               <span>昵称</span>
               <input v-model="draft.nickname" autocomplete="nickname" required maxlength="40" :disabled="saving" aria-label="本地昵称">
-            </label>
-            <label class="settings-field">
-              <span>邮箱</span>
-              <input v-model="draft.email" type="email" autocomplete="email" maxlength="254" :disabled="saving" placeholder="未设置" aria-label="本地邮箱">
             </label>
           </div>
         </div>
@@ -103,6 +126,13 @@ async function save() {
   gap: 16px;
   width: 100%;
 }
+
+.web-account-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
+.web-account-identity { display: grid; gap: 2px; min-width: 0; }
+.web-account-identity strong { overflow-wrap: anywhere; font-size: var(--ds-text-lg); font-weight: var(--ds-weight-strong); }
+.web-account-identity span, .web-account-note { color: var(--ds-text-secondary); font-size: var(--ds-text-sm); }
+.web-account-actions { display: flex; align-items: center; gap: 12px; }
+.web-account-body > p { flex-basis: 100%; margin: 0; }
 
 .local-profile-summary {
   display: flex;

@@ -31,6 +31,8 @@ import AttendanceWorkspace from "../features/attendance/components/AttendanceWor
 import PlatformWorkspace from "../features/platforms/components/PlatformWorkspace.vue";
 import SettingsDialog from "../features/settings/components/SettingsDialog.vue";
 import LocalProfileAvatar from "../features/accounts/components/LocalProfileAvatar.vue";
+import AuthGate from "../features/auth/components/AuthGate.vue";
+import { authBridge, createAuthSession, gateRequired } from "../features/auth/lib/session.js";
 import { loadLocalProfile, saveLocalProfile } from "../features/accounts/lib/local-profile.js";
 import { allowedProjectLink, checkPublishedRelease, loadUpdatePreference, saveUpdatePreference } from "./lib/product.js";
 import TaskMonitor from "../features/tasks/components/TaskMonitor.vue";
@@ -127,6 +129,12 @@ const settingsInfo = ref(null);
 const settingsSection = ref("account");
 const settingsOpen = ref(false);
 const localProfile = ref(loadLocalProfile());
+const authState = ref(null), authError = ref(""), authBusy = ref(false);
+const authGateOpen = computed(() => gateRequired(authState.value));
+const authSession = authBridge() ? createAuthSession(authBridge(), { onState: value => { authState.value = value; }, onError: value => { authError.value = value; } }) : null;
+watch(authGateOpen, open => { if (open) settingsOpen.value = false; });
+async function authAction(action) { authBusy.value = true; try { await authSession?.[action](); } finally { authBusy.value = false; } }
+const authAccount = computed(() => ({ available: Boolean(authSession) && Boolean(authState.value) && authState.value.status !== "unavailable", state: authState.value, error: authError.value || authState.value?.error || "", busy: authBusy.value }));
 const autoCheckUpdates = ref(loadUpdatePreference());
 const updateState = ref({status:"idle",message:""});
 let executionDefaultsLoaded = false;
@@ -2239,11 +2247,13 @@ onMounted(async () => {
   document.addEventListener("click", closeAccountMenuOnOutsideClick);
   document.addEventListener("keydown", closeAccountMenuOnEscape);
   setupOpen.value = !onboardingPreviouslyCompleted();
+  void authSession?.start();
   await runLaunchSequence();
 });
 
 onUnmounted(() => {
   appUnmounted = true;
+  authSession?.dispose();
   authorizationFlow.dispose();
   document.removeEventListener("click", closeAccountMenuOnOutsideClick);
   document.removeEventListener("keydown", closeAccountMenuOnEscape);
@@ -2269,7 +2279,7 @@ onUnmounted(() => {
     :error="launchError"
     @retry="runLaunchSequence"
   />
-  <div v-show="launchComplete" class="app-shell" :inert="setupOpen || !launchComplete || undefined">
+  <div v-show="launchComplete" class="app-shell" :inert="setupOpen || authGateOpen || !launchComplete || undefined">
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark"><img src="/brand/mumu.png" width="35" height="35" alt="" /></span>
@@ -2813,7 +2823,7 @@ onUnmounted(() => {
       </Transition>
     </div>
 
-    <SettingsDialog :open="settingsOpen" v-model:section="settingsSection" :accounts="accounts" :info="settingsInfo" :profile="localProfile" :save-profile="updateLocalProfile" :update="updateState" :auto-check="autoCheckUpdates" :check-updates="checkForUpdates" :set-auto-check="updateAutoCheck" :open-external="openProjectLink" :open-data="openDataDirectory" :open-logs="openLogDirectory" @close="settingsOpen=false" @saved="preferencesSaved" @model-saved="modelSettingsSaved" @platforms="settingsOpen=false;activePage='platforms'" />
+    <SettingsDialog :open="settingsOpen" v-model:section="settingsSection" :accounts="accounts" :info="settingsInfo" :profile="localProfile" :save-profile="updateLocalProfile" :auth="authAccount" @auth-login="authAction('login')" @auth-cancel="authAction('cancel')" @auth-logout="authAction('logout')" :update="updateState" :auto-check="autoCheckUpdates" :check-updates="checkForUpdates" :set-auto-check="updateAutoCheck" :open-external="openProjectLink" :open-data="openDataDirectory" :open-logs="openLogDirectory" @close="settingsOpen=false" @saved="preferencesSaved" @model-saved="modelSettingsSaved" @platforms="settingsOpen=false;activePage='platforms'" />
     <LearningTaskDetails :open="learningResultOpen" :run-id="learningResultId" @close="learningResultOpen = false" @workspace="openLearningWorkspace" />
 
     <Transition name="dialog">
@@ -3215,7 +3225,8 @@ onUnmounted(() => {
 
 
     <AccountAuthorization :open="authorizationOpen" :state="authorizationState" :platform-label="platformLabel(authorizationState.platform)" @close="authorizationOpen = false" @retry="authorizationFlow.retry()" />
-    <StartupExperience v-if="launchComplete && setupOpen" :can-close="setupDismissible" @close="setupOpen=false" :scope="setupScope" :accounts="accounts" :model-configured="Boolean(health?.ai_configured)" @ready="setupRuntimeReady" @complete="finishSetup" @model-saved="modelSettingsSaved" @authorized="accounts = $event" />
+    <AuthGate v-if="launchComplete && authGateOpen" :status="authState.status" :error="authAccount.error" :busy="authBusy" @login="authAction('login')" @cancel="authAction('cancel')" @guest="authAction('guest')" />
+    <StartupExperience v-if="launchComplete && setupOpen && !authGateOpen" :can-close="setupDismissible" @close="setupOpen=false" :scope="setupScope" :accounts="accounts" :model-configured="Boolean(health?.ai_configured)" @ready="setupRuntimeReady" @complete="finishSetup" @model-saved="modelSettingsSaved" @authorized="accounts = $event" />
 
     <Transition name="dialog">
       <div v-if="deleteTaskTarget" class="modal-backdrop" @mousedown.self="!deleteTaskBusy && (deleteTaskTarget = null)">

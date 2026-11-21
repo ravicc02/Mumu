@@ -6,8 +6,8 @@ import LocalAccountSettings from "../../accounts/components/LocalAccountSettings
 import AboutSettings from "./AboutSettings.vue";
 import SettingsWorkspace from "./SettingsWorkspace.vue";
 import DataSettings from "./DataSettings.vue";
-const props=defineProps({open:Boolean,section:{type:String,default:"account"},accounts:{type:Array,default:()=>[]},info:Object,profile:{type:Object,required:true},saveProfile:{type:Function,required:true},update:{type:Object,required:true},autoCheck:Boolean,checkUpdates:Function,setAutoCheck:Function,openExternal:Function,openData:Function,openLogs:Function});
-const emit=defineEmits(["close","update:section","saved","model-saved","platforms"]);
+const props=defineProps({open:Boolean,section:{type:String,default:"account"},accounts:{type:Array,default:()=>[]},info:Object,profile:{type:Object,required:true},auth:{type:Object,default:null},saveProfile:{type:Function,required:true},update:{type:Object,required:true},autoCheck:Boolean,checkUpdates:Function,setAutoCheck:Function,openExternal:Function,openData:Function,openLogs:Function});
+const emit=defineEmits(["close","update:section","saved","model-saved","platforms","auth-login","auth-cancel","auth-logout"]);
 const icons={account:UserRound,model:Cpu,assignments:ClipboardList,learning:BookOpen,attendance:Globe2,system:Settings2,data:Database,about:Info};
 const dialog=ref(null),content=ref(null),query=ref(""),initialized=ref(false),configurationSection=ref("model"),feedback=ref(""),feedbackError=ref(false);
 const current=computed(()=>settingsNavigation.find(item=>item.id===props.section)||settingsNavigation[0]);
@@ -63,7 +63,7 @@ async function directory(kind){feedback.value="";feedbackError.value=false;try{c
             <header class="application-settings-header">
               <div class="application-settings-title">
                 <div>
-                  <h2 id="application-settings-title">{{current.id==='account'?'本地账户':current.label}}</h2>
+                  <h2 id="application-settings-title">{{current.label}}</h2>
                 </div>
               </div>
               <button class="icon-button settings-close" type="button" aria-label="关闭设置" title="关闭" @click="emit('close')"><X :size="19" /></button>
@@ -78,7 +78,7 @@ async function directory(kind){feedback.value="";feedbackError.value=false;try{c
                 <button class="button light" type="button" @click="query=''">清除搜索</button>
               </div>
               <div v-show="filtered.length" class="settings-content-sections">
-                <LocalAccountSettings v-show="current.id==='account'" :profile="profile" :save-profile="saveProfile" />
+                <LocalAccountSettings v-show="current.id==='account'" :profile="profile" :save-profile="saveProfile" :auth="auth" @auth-login="emit('auth-login')" @auth-cancel="emit('auth-cancel')" @auth-logout="emit('auth-logout')" />
                 <KeepAlive>
                   <SettingsWorkspace
                     v-if="isConfiguration"

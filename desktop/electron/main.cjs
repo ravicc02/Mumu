@@ -1,10 +1,11 @@
-const { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, shell, Tray } = require("electron");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
 const http = require("node:http");
 const product = require("../product.json");
 const { resolveDataRoot } = require("./data-root.cjs");
 const { allowedProjectLink } = require("./external-links.cjs");
+const { createAuth, createUnavailableAuth, resolveOrigin } = require("./auth.cjs");
 const { registerClipboard } = require("./clipboard.cjs");
 const { createBootstrap, verifyBackendHealth } = require("./bootstrap.cjs");
 const { readWindowsLocation } = require("./windows-location.cjs");
@@ -14,6 +15,8 @@ let backendProcess = null;
 let mainWindow = null;
 let bootstrap = null;
 let tray = null;
+let auth = null;
+let lastAuthStatus = "signed-out";
 let quitting = false;
 const isDev = !app.isPackaged;
 app.setName(product.name);
@@ -216,6 +219,7 @@ app.on("activate", () => {
 
 app.on("before-quit", () => {
   quitting = true;
+  auth?.dispose();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -239,6 +243,37 @@ for (const action of ["get", "check", "install"]) {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("启动操作来源无效");
     if (!bootstrap) throw new Error("启动环境尚未就绪");
     return bootstrap[action]();
+  });
+}
+
+function ownWindowRequest(event) {
+  return mainWindow && event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame;
+}
+
+function authService() {
+  if (!auth) {
+    const origin = resolveOrigin(product, process.env, app.isPackaged);
+    auth = !origin ? createUnavailableAuth() : createAuth({
+      origin,
+      dataRoot: dataRoot(),
+      safeStorage,
+      openExternal: url => shell.openExternal(url),
+      notify: value => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("app:auth-changed", value);
+        // 浏览器授权完成后把应用带回前台；启动时的会话核验不抢焦点。
+        if (value.status === "signed-in" && lastAuthStatus === "waiting") showMainWindow();
+        lastAuthStatus = value.status;
+      }
+    });
+    void auth.refresh();
+  }
+  return auth;
+}
+
+for (const [channel, action] of [["get", "state"], ["login", "login"], ["cancel", "cancel"], ["guest", "guest"], ["logout", "logout"]]) {
+  ipcMain.handle("app:auth:" + channel, event => {
+    if (!ownWindowRequest(event)) throw new Error("登录操作来源无效");
+    return authService()[action]();
   });
 }
 

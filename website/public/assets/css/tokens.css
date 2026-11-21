@@ -1,0 +1,124 @@
+/* 与桌面应用共用的三层 token：L1 语义色随主题变化，L2 结构 token 恒定，组件只引用它们。 */
+:root {
+  color-scheme: light;
+
+  --ds-brand-primary: #2557a7;
+  --ds-brand-primary-text: #fbfeff;
+  --ds-glow-rgb: 37, 87, 167;
+  --ds-selected-ink: #173f7a;
+
+  --ds-text-rgb: 23, 43, 70;
+  --ds-text-primary: rgba(var(--ds-text-rgb), .92);
+  --ds-text-secondary: rgba(var(--ds-text-rgb), .74);
+  --ds-text-tertiary: rgba(var(--ds-text-rgb), .7);
+
+  --ds-danger: #b6413b;
+  --ds-success: #1b7550;
+  --ds-warning: #94620f;
+  --ds-state-mix: 8%;
+
+  --ds-surface-100: #ffffff;
+  --ds-surface-200: #eaf0f8;
+  --ds-surface-300: #e0e8f3;
+  --ds-surface-400: #d6e0ee;
+  --ds-surface-input: color-mix(in srgb, var(--ds-surface-200) 30%, var(--ds-surface-100));
+  --ds-on-surface: rgba(37, 60, 94, .06);
+  --ds-on-surface-active: rgba(37, 60, 94, .1);
+  --ds-divider-mix: 14%;
+
+  --ds-danger-bg: color-mix(in srgb, var(--ds-danger) var(--ds-state-mix), var(--ds-surface-100));
+  --ds-success-bg: color-mix(in srgb, var(--ds-success) var(--ds-state-mix), var(--ds-surface-100));
+  --ds-warning-bg: color-mix(in srgb, var(--ds-warning) var(--ds-state-mix), var(--ds-surface-100));
+  --ds-border: color-mix(in srgb, var(--ds-text-primary) var(--ds-divider-mix), transparent);
+  --ds-selected-surface: color-mix(in srgb, var(--ds-brand-primary) 16%, var(--ds-surface-100));
+  --ds-selected-wash: color-mix(in srgb, var(--ds-brand-primary) 8%, var(--ds-surface-100));
+  --ds-header-bg: color-mix(in srgb, var(--ds-surface-200) 86%, transparent);
+
+  --ds-corner-radius-scale: 1;
+  --ds-radius-sm: calc(8px * var(--ds-corner-radius-scale));
+  --ds-radius-md: calc(12px * var(--ds-corner-radius-scale));
+  --ds-radius-lg: calc(18px * var(--ds-corner-radius-scale));
+  --ds-radius-xl: calc(24px * var(--ds-corner-radius-scale));
+  --ds-radius-pill: 9999px;
+
+  --ds-elevation-100: inset .5px .5px .5px #fff, 0 0 .5px .5px rgba(0,0,0,.04), .5px .5px 1px rgba(0,0,0,.08);
+  --ds-elevation-200: 0 0 0 .5px rgba(var(--ds-glow-rgb), .12), 0 9px 4px rgba(0,0,0,.01), 0 5px 3px rgba(0,0,0,.02), 0 2px 2px rgba(0,0,0,.03), 0 1px 1px rgba(0,0,0,.04), inset .5px .5px .5px rgba(255,255,255,.85);
+  --ds-elevation-300: inset 0 0 .5px .5px rgba(255,255,255,.8), 0 0 0 .5px rgba(0,0,0,.04), 0 3px 6px rgba(0,0,0,.04), 0 11px 11px rgba(0,0,0,.03), 0 24px 15px rgba(0,0,0,.02), 0 43px 17px rgba(0,0,0,.01);
+  --ds-input-shadow: 0 0 .5px .5px rgba(0,0,0,.1), .5px .5px 1px rgba(0,0,0,.18);
+  --ds-input-shadow-hover: 0 0 .5px .5px rgba(0,0,0,.04), 0 0 0 .5px color-mix(in srgb, var(--ds-brand-primary) 24%, transparent), .5px .5px 1px rgba(0,0,0,.08);
+  --ds-input-shadow-focus: 0 0 .5px .5px rgba(0,0,0,.04), 0 0 0 3px color-mix(in srgb, var(--ds-brand-primary) 10%, transparent), 0 0 0 1px color-mix(in srgb, var(--ds-brand-primary) 24%, transparent);
+
+  --ds-duration-fast: 180ms;
+  --ds-duration-base: 240ms;
+  --ds-duration-slow: 350ms;
+  --ds-duration-layout: 500ms;
+  --ds-ease-swift: cubic-bezier(.33, 1, .68, 1);
+  --ds-ease-soft: cubic-bezier(.22, 1, .36, 1);
+  --ds-motion-swift: var(--ds-duration-fast) var(--ds-ease-swift);
+  --ds-motion-soft: var(--ds-duration-base) var(--ds-ease-soft);
+  --ds-motion-layout: var(--ds-duration-layout) var(--ds-ease-soft);
+
+  --ds-font-sans: "Inter Variable", Inter, "Noto Sans SC Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ds-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-6: 24px;
+  --ds-space-8: 32px;
+
+  --ds-z-content: 1;
+  --ds-z-sticky: 10;
+  --ds-z-popover: 40;
+}
+
+html.dark {
+  color-scheme: dark;
+
+  --ds-brand-primary: #7db1ff;
+  --ds-brand-primary-text: rgba(0, 0, 0, .9);
+  --ds-glow-rgb: 82, 140, 232;
+  --ds-selected-ink: #b7d3ff;
+
+  --ds-text-rgb: 255, 255, 255;
+  --ds-text-primary: rgba(255, 255, 255, .9);
+  --ds-text-secondary: rgba(255, 255, 255, .62);
+  --ds-text-tertiary: rgba(255, 255, 255, .54);
+
+  --ds-danger: #ff8a80;
+  --ds-success: #4ade80;
+  --ds-warning: #e0a830;
+  --ds-state-mix: 12%;
+
+  --ds-surface-100: #0f1319;
+  --ds-surface-200: #151a22;
+  --ds-surface-300: #1e2530;
+  --ds-surface-400: #252d3a;
+  --ds-surface-input: var(--ds-surface-300);
+  --ds-on-surface: rgba(168, 184, 210, .08);
+  --ds-on-surface-active: rgba(168, 184, 210, .16);
+  --ds-divider-mix: 16%;
+  --ds-selected-surface: color-mix(in srgb, var(--ds-brand-primary) 22%, var(--ds-surface-100));
+  --ds-selected-wash: color-mix(in srgb, var(--ds-brand-primary) 12%, var(--ds-surface-100));
+
+  --ds-elevation-100: 0 0 0 .5px rgba(255,255,255,.08);
+  --ds-elevation-200: inset 0 0 0 .5px rgba(255,255,255,.12), 0 0 9px -4px rgba(0,0,0,.4), 0 0 32px -8px rgba(0,0,0,.16);
+  --ds-elevation-300: inset 0 0 0 .5px rgba(255,255,255,.12), 0 2px 12px -6px rgba(0,0,0,.44), 0 5px 36px -12px rgba(0,0,0,.2);
+  --ds-input-shadow: 0 0 0 .5px rgba(255,255,255,.12);
+  --ds-input-shadow-hover: 0 0 0 .5px rgba(255,255,255,.16);
+  --ds-input-shadow-focus: 0 0 1px .5px color-mix(in srgb, var(--ds-brand-primary) 56%, transparent), 0 0 0 4px color-mix(in srgb, var(--ds-brand-primary) 10%, transparent);
+}
+
+/* 官网尺度：展示字号远大于正文，桌面应用的 13px 基准不适用于营销页。 */
+:root {
+  --text-display: clamp(2.75rem, 1.2rem + 6.4vw, 6.75rem);
+  --text-title: clamp(1.75rem, 1.1rem + 2.4vw, 3.25rem);
+  --text-lead: clamp(1.0625rem, .98rem + .4vw, 1.3125rem);
+  --text-body: 1rem;
+  --text-small: .875rem;
+  --text-micro: .75rem;
+  --page-gutter: clamp(20px, 4vw, 56px);
+  --page-max: 1280px;
+  --section-gap: clamp(72px, 10vw, 144px);
+}

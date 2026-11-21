@@ -9,6 +9,18 @@ contextBridge.exposeInMainWorld("desktopApi", {
   getAutoLaunch: () => ipcRenderer.invoke("app:get-auto-launch"),
   setAutoLaunch: enabled => ipcRenderer.invoke("app:set-auto-launch",Boolean(enabled)),
   openExternal: url => ipcRenderer.invoke("app:open-project-link",url),
+  auth: {
+    state: () => ipcRenderer.invoke("app:auth:get"),
+    login: () => ipcRenderer.invoke("app:auth:login"),
+    cancel: () => ipcRenderer.invoke("app:auth:cancel"),
+    guest: () => ipcRenderer.invoke("app:auth:guest"),
+    logout: () => ipcRenderer.invoke("app:auth:logout"),
+    onChange: listener => {
+      const handler = (_event, value) => listener(value);
+      ipcRenderer.on("app:auth-changed", handler);
+      return () => ipcRenderer.removeListener("app:auth-changed", handler);
+    }
+  },
   openDataDirectory: () => ipcRenderer.invoke("app:open-data-directory"),
   openLogDirectory: () => ipcRenderer.invoke("app:open-log-directory"),
   ...(process.platform === "win32" ? {
