@@ -24,6 +24,7 @@ try {
         --name "mumu-backend" `
         --collect-all browser_use `
         --collect-all playwright `
+        --collect-all tzdata `
         --exclude-module torch `
         --exclude-module torchvision `
         --exclude-module tensorflow `

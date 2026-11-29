@@ -26,17 +26,29 @@ async function requireFreePort() {
   await new Promise(resolve => server.close(resolve));
 }
 
+async function readLocalApi(page, route, options) {
+  return page.evaluate(async ({route, options}) => {
+    const response = await fetch('http://127.0.0.1:8877' + route, options);
+    if (!response.ok) throw new Error(`${route} returned HTTP ${response.status}`);
+    return response.json();
+  }, {route, options});
+}
+
 async function exercise(executable, name, platform) {
   const scope = path.join(temporary, name);
   const dataRoot = path.join(scope, 'data');
   const profile = path.join(scope, 'profile');
   const config = path.join(scope, 'config');
   const errors = [];
-  const environment = {...process.env, MUMU_DATA:dataRoot, MUMU_CHROME_PATH:browserPath, XDG_CONFIG_HOME:config};
+  // Use the packaged time zone data even on machines that install it system-wide.
+  const environment = {...process.env, PYTHONTZPATH:'', MUMU_DATA:dataRoot, MUMU_CHROME_PATH:browserPath, XDG_CONFIG_HOME:config};
   if (name.startsWith('appimage')) environment.APPIMAGE_EXTRACT_AND_RUN = '1';
   let application;
   let accountId;
   for (let restart = 0; restart < 2; restart++) {
+    let phase = 'launch';
+    const attempt = `${name} ${restart === 0 ? 'first launch' : 'restart'}`;
+    console.log(`Verifying ${attempt} (${platform})`);
     await requireFreePort();
     try {
       application = await _electron.launch({executablePath:executable,
@@ -45,7 +57,7 @@ async function exercise(executable, name, platform) {
       const page = await application.firstWindow();
       page.setDefaultTimeout(60000);
       page.on('pageerror', error => errors.push(error.message));
-      await page.locator('.launch-experience').waitFor({state:'hidden'});
+      phase = 'edition check';
       const authState = await page.evaluate(() => window.desktopApi.auth.state());
       if (edition === 'official') {
         assert.equal(authState.status, 'signed-out');
@@ -55,12 +67,15 @@ async function exercise(executable, name, platform) {
       } else {
         assert.equal(authState.status, 'unavailable');
       }
+      phase = 'wait for workspace and local backend';
+      await page.locator('.dashboard-heading').waitFor();
+      await page.waitForFunction(async () => (await window.desktopApi.bootstrapState()).backendReady);
+      const health = await readLocalApi(page, '/api/health');
+      assert.equal(health.ok, true);
+      assert.equal(health.version, version);
+      assert.equal(await fs.realpath(health.data_root), await fs.realpath(dataRoot));
       if (restart === 0) {
-        await page.waitForFunction(async () => (await window.desktopApi.bootstrapState()).status === 'ready');
-        const health = await (await fetch('http://127.0.0.1:8877/api/health')).json();
-        assert.equal(health.ok, true);
-        assert.equal(health.version, version);
-        assert.equal(await fs.realpath(health.data_root), await fs.realpath(dataRoot));
+        phase = 'first-run setup';
         await page.getByRole('heading', {name:'连接模型服务', exact:true}).waitFor();
         await page.getByRole('button', {name:'稍后配置', exact:true}).click();
         await page.getByRole('heading', {name:'授权学习平台', exact:true}).waitFor();
@@ -68,11 +83,12 @@ async function exercise(executable, name, platform) {
         await page.getByRole('button', {name:'跳过，进入工作区', exact:true}).click();
         await page.locator('.startup-experience').waitFor({state:'hidden'});
         await page.evaluate(() => localStorage.setItem('mumu-linux-smoke', 'persisted'));
-        const created = await fetch('http://127.0.0.1:8877/api/accounts', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:'Linux fixture', platform:'chaoxing'})});
-        assert.equal(created.ok, true, await created.text().then(text => text.slice(0, 200)));
+        phase = 'account fixture';
+        await readLocalApi(page, '/api/accounts', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:'Linux fixture', platform:'chaoxing'})});
         // Read the fixture through the normal account API on both launches.
-        const accounts = await (await fetch('http://127.0.0.1:8877/api/accounts')).json();
+        const accounts = await readLocalApi(page, '/api/accounts');
         accountId = accounts[0].id;
+        phase = 'workspace and auto-launch';
         const initial = await page.evaluate(() => window.desktopApi.getAutoLaunch());
         assert.deepEqual(initial, {supported:true, enabled:false});
         assert.equal((await page.evaluate(() => window.desktopApi.setAutoLaunch(true))).enabled, true);
@@ -93,19 +109,22 @@ async function exercise(executable, name, platform) {
         assert.equal(await page.locator('.about-version').innerText(), `版本 ${version}`);
         await page.getByRole('button', {name:'关闭设置', exact:true}).click();
         await page.screenshot({path:path.join(scope, 'workspace.png')});
+        phase = 'closing window keeps backend active';
         const windowId = await application.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].id);
         await application.evaluate(({BrowserWindow}, id) => BrowserWindow.fromId(id).close(), windowId);
-        assert.equal((await (await fetch('http://127.0.0.1:8877/api/health')).json()).ok, true);
         assert.equal(await application.evaluate(({BrowserWindow}, id) => !BrowserWindow.fromId(id).isDestroyed(), windowId), true);
+        assert.equal((await readLocalApi(page, '/api/health')).ok, true);
       } else {
-        await page.locator('.dashboard-heading').waitFor();
+        phase = 'restart persistence';
         assert.equal(await page.locator('.startup-experience').count(), 0);
         assert.equal(await page.evaluate(() => localStorage.getItem('mumu-linux-smoke')), 'persisted');
-        const accounts = await (await fetch('http://127.0.0.1:8877/api/accounts')).json();
+        const accounts = await readLocalApi(page, '/api/accounts');
         assert.equal(accounts.some(account => account.id === accountId), true);
       }
       assert.equal(await page.locator('.brand-mark img').evaluate(image => image.complete && image.naturalWidth > 0), true);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    } catch (error) {
+      throw new Error(`${attempt} failed during ${phase}`, {cause:error});
     } finally {
       if (application) await application.close();
       application = null;

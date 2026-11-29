@@ -10,6 +10,7 @@ chardet>=5.2.0,<6
 pydantic==2.12.5
 beautifulsoup4>=4.12
 python-multipart>=0.0.20
+tzdata>=2025.2
 pytest>=8.3
 pytest-asyncio>=0.24
 pyinstaller>=6.12

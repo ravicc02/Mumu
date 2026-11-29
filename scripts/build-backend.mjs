@@ -24,7 +24,7 @@ const resources = [
   ['build/diagnostic-build.json','app/diagnostics'],
 ];
 run(python, [path.join(root,'scripts/run_pyinstaller.py'), '--noconfirm','--clean','--onedir','--name','mumu-backend',
-  '--collect-all','browser_use','--collect-all','playwright',
+  '--collect-all','browser_use','--collect-all','playwright','--collect-all','tzdata',
   ...['torch','torchvision','tensorflow','onnxruntime','pandas','scipy','matplotlib','numba','llvmlite','sklearn','openpyxl','sqlalchemy'].flatMap(name=>['--exclude-module',name]),
   '--runtime-hook',path.join(root,'scripts/pyinstaller_runtime_hook.py'),'--collect-submodules','app',
   ...resources.flatMap(([source,destination])=>['--add-data',source+path.delimiter+destination]),
