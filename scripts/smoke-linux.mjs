@@ -16,7 +16,9 @@ const python = process.env.MUMU_PYTHON || 'python3';
 const driver = execFileSync(python, ['-c', "import pathlib,playwright; print(pathlib.Path(playwright.__file__).parent/'driver'/'package')"], {encoding:'utf8'}).trim();
 const {_electron} = createRequire(import.meta.url)(driver);
 const browserPath = execFileSync(python, ['-c', "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()"], {encoding:'utf8'}).trim();
-const evidence = {version, platform:'linux', arch:'x64', isolated_data:true, sessions:[]};
+const edition = process.env.MUMU_SMOKE_EDITION || 'open-source';
+assert.ok(['open-source', 'official'].includes(edition), 'MUMU_SMOKE_EDITION must be open-source or official');
+const evidence = {version, edition, platform:'linux', arch:'x64', isolated_data:true, sessions:[]};
 
 async function requireFreePort() {
   const server = net.createServer();
@@ -43,14 +45,22 @@ async function exercise(executable, name, platform) {
       const page = await application.firstWindow();
       page.setDefaultTimeout(60000);
       page.on('pageerror', error => errors.push(error.message));
+      await page.locator('.launch-experience').waitFor({state:'hidden'});
+      const authState = await page.evaluate(() => window.desktopApi.auth.state());
+      if (edition === 'official') {
+        assert.equal(authState.status, 'signed-out');
+        await page.getByRole('button', {name:'游客登录', exact:true}).click();
+        await page.locator('.auth-gate').waitFor({state:'hidden'});
+        assert.equal(await page.evaluate(async () => (await window.desktopApi.auth.state()).status), 'guest');
+      } else {
+        assert.equal(authState.status, 'unavailable');
+      }
       if (restart === 0) {
-        await page.getByRole('heading', {name:'准备浏览器环境', exact:true}).waitFor();
         await page.waitForFunction(async () => (await window.desktopApi.bootstrapState()).status === 'ready');
         const health = await (await fetch('http://127.0.0.1:8877/api/health')).json();
         assert.equal(health.ok, true);
         assert.equal(health.version, version);
         assert.equal(await fs.realpath(health.data_root), await fs.realpath(dataRoot));
-        await page.getByRole('button', {name:'下一步', exact:true}).click();
         await page.getByRole('heading', {name:'连接模型服务', exact:true}).waitFor();
         await page.getByRole('button', {name:'稍后配置', exact:true}).click();
         await page.getByRole('heading', {name:'授权学习平台', exact:true}).waitFor();
