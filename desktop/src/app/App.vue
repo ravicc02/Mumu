@@ -49,7 +49,7 @@ import { createCollectionController } from "../features/assignments/lib/collecti
 import { createAssignmentListCache } from "../features/assignments/lib/list-cache.js";
 import { collectAccountBatch } from "../features/assignments/lib/collection-batch.js";
 import AssignmentAutomation from "../features/assignments/components/AssignmentAutomation.vue";
-import { assignmentDeadline, assignmentExpired } from "../features/assignments/lib/availability.js";
+import { assignmentDeadline, assignmentExpired, assignmentOutstanding } from "../features/assignments/lib/availability.js";
 import { buildTaskOverview } from "../features/tasks/lib/overview.js";
 import { accountsForBusiness, businessAccountId, supportsBusiness } from "../features/platforms/lib/catalog.js";
 import Tabs from "../shared/controls/Tabs.vue";
@@ -93,6 +93,8 @@ const initialAssignmentFilter = preference(`assignment-filter:${preference('acco
 const assignmentFilter = ref(['processable', 'unprocessable'].includes(initialAssignmentFilter) ? initialAssignmentFilter : 'processable');
 const assignmentSort = ref("course");
 const assignmentWorkspaceView = ref(["list", "automation"].includes(preference("assignment-view", "list")) ? preference("assignment-view", "list") : "list");
+const assignmentCollectionYear = ref(currentAcademicYear());
+const assignmentCollectionYears = Array.from({ length: 101 }, (_, index) => 2100 - index);
 watch(assignmentWorkspaceView, value => remember("assignment-view", value));
 const inspectorOpen = ref(preference("inspector-open", false) === true);
 const inspectorTab = ref(preference("inspector-tab", "browser") === "log" ? "log" : "browser");
@@ -232,6 +234,23 @@ const launchProgress = ref(8);
 const launchDetail = ref("正在检查浏览器、自动化组件与运行库");
 const launchError = ref("");
 const launchHeading = computed(() => launchMessageForState(launchState.value));
+const launchInstalling = ref(false);
+const launchRecovery = computed(() => {
+  const state = launchState.value;
+  if (!launchError.value || !state) return null;
+  const items = (state.items || []).filter(item => item.status !== "ready").map(item => ({ id: item.id, label: item.label, detail: item.detail, command: item.command }));
+  if (!items.length && !state.recoveryCommand && !state.output) return null;
+  const installable = Boolean(window.desktopApi?.installDependencies) && (state.items || []).some(item => item.status === "missing" && item.installable);
+  return { items, installable, installing: launchInstalling.value, recoveryCommand: state.status === "error" ? state.recoveryCommand : "", output: state.output || "" };
+});
+async function installLaunchDependencies() {
+  if (launchInstalling.value || !window.desktopApi?.installDependencies) return;
+  launchInstalling.value = true;
+  try { syncLaunchState(await window.desktopApi.installDependencies()); }
+  catch (failure) { launchError.value = conciseMessage(failure?.message || failure); }
+  finally { launchInstalling.value = false; }
+  await runLaunchSequence();
+}
 let launchProgressTimer = null;
 const setupScope = computed(() => settingsInfo.value?.data_root || health.value?.data_root || "");
 let initializationChecked = false;
@@ -266,11 +285,6 @@ async function initializeFirstRun() {
     return;
   }
   setupOpen.value = true;
-}
-async function setupRuntimeReady() {
-  await connectBackend();
-  if (!setupDismissible.value) await initializeFirstRun();
-  startConnectionMonitor();
 }
 async function finishSetup() {
   initializationChecked = true;
@@ -338,8 +352,7 @@ function ensureBusinessAccount() {
 const matchingAssignments = computed(() => {
   const query = assignmentQuery.value.trim().toLocaleLowerCase();
   return assignments.value.filter((assignment) => {
-    return ["unfinished", "未交", "未完成"].includes(assignment.status)
-      && !assignmentExpired(assignment, new Date(availabilityNow.value))
+    return assignmentOutstanding(assignment, new Date(availabilityNow.value))
       && (!selectedSemester.value || assignment.semester === selectedSemester.value)
       && (!query || `${assignment.title} ${assignment.course_name}`.toLocaleLowerCase().includes(query));
   }).sort((left, right) => assignmentSort.value === "title"
@@ -574,7 +587,9 @@ function collectionRunLabel(run) {
   if (run.status === "failed") {
     return run.error || "采集失败";
   }
-  return "采集完成 · 当前 " + assignments.value.filter(item => !assignmentExpired(item, new Date(availabilityNow.value))).length + " 个待处理";
+  const now = new Date(availabilityNow.value);
+  const pending = assignments.value.filter(item => item.submittable && assignmentOutstanding(item, now)).length;
+  return `采集完成 · ${run.processed_courses ?? 0} 门课程 · ${run.assignment_count ?? 0} 条作业 · ${pending} 个待处理`;
 }
 
 function assignmentEmptyTitle() {
@@ -1039,12 +1054,8 @@ async function runLaunchSequence() {
       const state = await window.desktopApi.checkDependencies();
       syncLaunchState(state);
       if (launchRequiresSetup(state)) {
-        launchProgress.value = 100;
-        launchDetail.value = "需要完成浏览器与运行库配置";
-        await wait(Math.max(0, LAUNCH_MINIMUM_MS - (Date.now() - startedAt)));
-        setupOpen.value = true;
-        launchComplete.value = true;
-        return;
+        const missing = (state.items || []).filter(item => item.status !== "ready").map(item => item.label);
+        throw new Error(missing.length ? `运行环境不完整：${missing.join("、")}。可安装缺少的组件，或复制下方命令手动处理。` : "运行环境不完整");
       }
       if (state?.status === "error") throw new Error(state.error || "运行环境准备失败");
     } else {
@@ -1206,8 +1217,6 @@ async function confirmDeleteAccount() {
 function collectionSkipReason(account) {
   if (account.status !== "ready") return "账号尚未授权";
   if (!platforms.value.find(item => item.name === account.platform)?.assignments) return "该平台不支持作业采集";
-  if (account.learning_run) return "网课任务占用中";
-  if (jobs.value.some(job => job.account_id === account.id && (job.browser_available || activeJobStatuses.has(job.status)))) return "作业任务占用中";
   if (accountCollections.value[account.id]?.pending || accountCollections.value[account.id]?.run?.status === "running") return "该账号正在采集";
   return "";
 }
@@ -1237,8 +1246,11 @@ async function collectAssignments() {
   if (reason) { notice.value = reason; return; }
   error.value = "";
   try {
-    const result = await collectOneAccount(account, currentAcademicYear());
-    notice.value = account.name + "：采集完成，当前 " + result.submittable + " 个待处理" + (result.status === "partial" ? "，部分课程失败" : "");
+    const requestedYear = assignmentCollectionYear.value;
+    const result = await collectOneAccount(account, requestedYear);
+    const scope = result.fallback ? `${requestedYear} 年无匹配，已回退至全部可用课程，` : "采集完成，";
+    if (result.fallback && selectedAccountId.value === account.id) selectedSemester.value = "";
+    notice.value = account.name + "：" + scope + "当前 " + result.submittable + " 个待处理" + (result.status === "partial" ? "，部分课程失败" : "");
   } catch (failure) { setError(new Error(account.name + "：" + failure.message)); }
 }
 
@@ -2277,7 +2289,9 @@ onUnmounted(() => {
     :message="launchHeading"
     :detail="launchDetail"
     :error="launchError"
+    :recovery="launchRecovery"
     @retry="runLaunchSequence"
+    @install="installLaunchDependencies"
   />
   <div v-show="launchComplete" class="app-shell" :inert="setupOpen || authGateOpen || !launchComplete || undefined">
     <header class="topbar">
@@ -2440,11 +2454,18 @@ onUnmounted(() => {
                   </option>
                 </select>
               </label>
+              <label v-if="selectedAccount?.platform === 'chaoxing'" class="semester-filter">
+                <span>采集范围</span>
+                <select v-model="assignmentCollectionYear" aria-label="作业采集范围">
+                  <option :value="0">全部可用课程</option>
+                  <option v-for="year in assignmentCollectionYears" :key="year" :value="year">{{ year }} 年开课</option>
+                </select>
+              </label>
               <button class="icon-button" type="button" title="作业配置" aria-label="打开作业配置" @click="openSettings('assignments')"><Settings2 :size="16" /></button>
               <button
                 class="button dark"
                 type="button"
-                :disabled="collecting || !selectedAccount || Boolean(selectedAccountActiveJob) || Boolean(selectedAccount?.learning_run)"
+                :disabled="collecting || !selectedAccount"
                 @click="collectAssignments"
               >
                 <RefreshCw :size="14" :class="{ spinning: collecting }" aria-hidden="true" />
@@ -2537,7 +2558,6 @@ onUnmounted(() => {
               v-else-if="selectedAccount && !collecting"
               class="button light"
               type="button"
-              :disabled="Boolean(selectedAccountActiveJob)"
               @click="collectAssignments"
             ><RefreshCw :size="14" aria-hidden="true" />采集作业</button>
           </div>
@@ -2548,7 +2568,7 @@ onUnmounted(() => {
           >
             <div class="course-heading">
               <h3>{{ group.courseName }}</h3>
-              <span>{{ group.semester }}</span>
+              <span>{{ group.semester || (selectedAccount?.platform === 'chaoxing' ? '开课年份未知' : '') }}</span>
             </div>
             <article
               v-for="assignment in group.items"
@@ -3226,7 +3246,7 @@ onUnmounted(() => {
 
     <AccountAuthorization :open="authorizationOpen" :state="authorizationState" :platform-label="platformLabel(authorizationState.platform)" @close="authorizationOpen = false" @retry="authorizationFlow.retry()" />
     <AuthGate v-if="launchComplete && authGateOpen" :status="authState.status" :error="authAccount.error" :busy="authBusy" @login="authAction('login')" @cancel="authAction('cancel')" @guest="authAction('guest')" />
-    <StartupExperience v-if="launchComplete && setupOpen && !authGateOpen" :can-close="setupDismissible" @close="setupOpen=false" :scope="setupScope" :accounts="accounts" :model-configured="Boolean(health?.ai_configured)" @ready="setupRuntimeReady" @complete="finishSetup" @model-saved="modelSettingsSaved" @authorized="accounts = $event" />
+    <StartupExperience v-if="launchComplete && setupOpen && !authGateOpen" :can-close="setupDismissible" @close="setupOpen=false" :scope="setupScope" :accounts="accounts" :model-configured="Boolean(health?.ai_configured)" @complete="finishSetup" @model-saved="modelSettingsSaved" @authorized="accounts = $event" />
 
     <Transition name="dialog">
       <div v-if="deleteTaskTarget" class="modal-backdrop" @mousedown.self="!deleteTaskBusy && (deleteTaskTarget = null)">

@@ -260,7 +260,6 @@ body .usage-query-panel .usage-table-wrap { border: 0; border-top: 1px solid var
 body .usage-query-panel h4 { margin: 24px 0 12px; }
 body .usage-query-panel .usage-note { margin-top: 0; }
 body .startup-content { background: var(--bg); }
-body .startup-environment { padding: 24px; border: 0; box-shadow: var(--ds-elevation-100); border-radius: var(--ds-radius-lg); background: var(--surface); }
 body .modal-actions { gap: 12px; padding-top: 20px; margin-top: 24px; }
 @media (max-width: 1250px) {
   body .learning-workspace { gap: 16px; padding: 16px; grid-template-columns: 260px minmax(0,1fr); }
@@ -295,7 +294,7 @@ body select:focus, body textarea:focus { border-color: var(--ds-selected-border)
   input, select, textarea, .platform-chip, .settings-card, .modal-card, .connector-card, .course-group,
   .detail-section, .provider-rail, .usage-query-panel, .platform-record-panel, .learning-courses,
   .learning-detail, .attendance-rail, .attendance-center, .attendance-run-panel, .town-toolbar,
-  .town-stage, .assignment-tools, .selection-toolbar, .application-settings-dialog, .startup-environment,
+  .town-stage, .assignment-tools, .selection-toolbar, .application-settings-dialog,
   .account-menu, .about-hero, .changelog-dialog, .town-task-card, .town-hover-card { corner-shape: superellipse(1.5); }
   .town-district, .company-boss-interact, .authorization-stages li > span { corner-shape: round; }
 }

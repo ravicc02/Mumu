@@ -195,6 +195,7 @@ class Database:
                   account_id TEXT NOT NULL,
                   academic_year INTEGER NOT NULL,
                   status TEXT NOT NULL,
+                  scope_complete INTEGER NOT NULL DEFAULT 0,
                   progress INTEGER NOT NULL DEFAULT 0,
                   current_course TEXT,
                   total_courses INTEGER NOT NULL DEFAULT 0,
@@ -462,6 +463,9 @@ class Database:
                 DROP INDEX IF EXISTS idx_jobs_active_assignment;
                 """
             )
+            collection_columns = {row["name"] for row in connection.execute("PRAGMA table_info(collection_runs)")}
+            if "scope_complete" not in collection_columns:
+                connection.execute("ALTER TABLE collection_runs ADD COLUMN scope_complete INTEGER NOT NULL DEFAULT 0")
             job_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
@@ -1007,6 +1011,10 @@ class Database:
             (account_id, academic_year),
         ).fetchall()]
         if failed_courses:
+            def failed(item):
+                course_id = item.get('course_id')
+                return (course_id, item.get('class_id')) in failed_courses or (course_id, None) in failed_courses
+
             previous = connection.execute(
                 'SELECT items_json FROM assignment_collection_cache WHERE account_id=? AND academic_year=?', (account_id, academic_year)
             ).fetchone()
@@ -1016,8 +1024,8 @@ class Database:
                     previous_items = []
             except (TypeError, ValueError):
                 previous_items = []
-            items = [item for item in items if item.get('course_id') not in failed_courses] + [
-                item for item in previous_items if isinstance(item, dict) and item.get('course_id') in failed_courses
+            items = [item for item in items if not failed(item)] + [
+                item for item in previous_items if isinstance(item, dict) and failed(item)
                 and item.get('account_id') == account_id and item.get('academic_year') == academic_year
             ]
         connection.execute(
@@ -1026,6 +1034,25 @@ class Database:
               run_id=excluded.run_id,collected_at=excluded.collected_at,items_json=excluded.items_json""",
             (account_id, academic_year, run_id, collected_at, json.dumps(items, ensure_ascii=False)),
         )
+
+    def seed_assignment_course_years(self, account_id, years, classes):
+        with self.connect() as connection:
+            years = set(years)
+            for course_id, class_id in classes:
+                years.update(row['academic_year'] for row in connection.execute(
+                    "SELECT DISTINCT academic_year FROM assignments WHERE account_id=? AND course_id=? AND class_id=?",
+                    (account_id, course_id, class_id)))
+            for year in years:
+                self._save_assignment_cache(connection, account_id, year, None, utc_now(), seed=True)
+            return years
+
+    def finalize_assignment_classes(self, account_id, run_id, selected, unavailable, failed_classes):
+        with self.connect() as connection:
+            for course_id, class_id in (set(selected) - failed_classes) | set(unavailable):
+                connection.execute("""UPDATE assignments SET active=0, updated_at=?
+                    WHERE account_id=? AND course_id=? AND class_id=? AND active=1
+                      AND COALESCE(last_seen_run_id, '') != ?""",
+                    (utc_now(), account_id, course_id, class_id, run_id))
 
     def list_assignments(
         self,
@@ -1145,6 +1172,23 @@ class Database:
             )
         return self.get_collection_run(run_id)
 
+    def recent_complete_assignment_collection(self, account_id: str, academic_year: int, max_age_seconds: int) -> str | None:
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=max_age_seconds)).isoformat()
+        with self.connect() as connection:
+            row = connection.execute(
+                """SELECT r.id FROM accounts AS a
+                   JOIN collection_runs AS r ON r.id = a.last_collection_run_id AND r.account_id = a.id
+                   JOIN assignment_collection_cache AS c ON c.account_id = a.id
+                     AND c.academic_year = r.academic_year AND c.run_id = r.id
+                   WHERE a.id = ? AND a.status = 'ready' AND r.academic_year = ?
+                     AND r.status = 'success' AND r.scope_complete = 1
+                     AND r.finished_at BETWEEN ? AND ?
+                     AND (a.last_login_at IS NULL OR a.last_login_at <= r.finished_at)""",
+                (account_id, academic_year, cutoff, now.isoformat()),
+            ).fetchone()
+        return row["id"] if row else None
+
     def get_collection_run(self, run_id: str) -> dict[str, Any]:
         with self.connect() as connection:
             row = connection.execute(
@@ -1222,6 +1266,8 @@ class Database:
         submittable_count: int,
         error: str | None = None,
         errors: list[dict[str, Any]] | None = None,
+        cache_years: set[int] | None = None,
+        scope_complete: bool = False,
     ) -> dict[str, Any]:
         finished_at = utc_now()
         account_status = {
@@ -1236,14 +1282,15 @@ class Database:
             ).fetchone()
             if not row:
                 raise KeyError("采集记录不存在")
-            failed_course_ids = {item.get('course_id') for item in errors or [] if item.get('course_id')}
-            if status == 'success' or (status == 'partial' and failed_course_ids):
-                self._save_assignment_cache(connection, row['account_id'], row['academic_year'], run_id, finished_at,
-                    failed_courses=failed_course_ids if status == 'partial' else None)
+            failed_classes = {(item['course_id'], item.get('class_id')) for item in errors or [] if item.get('course_id')}
+            if status == 'success' or (status == 'partial' and failed_classes):
+                for year in ({row['academic_year']} if cache_years is None else cache_years):
+                    self._save_assignment_cache(connection, row['account_id'], year, run_id, finished_at,
+                        failed_courses=failed_classes if status == 'partial' else None)
             connection.execute(
                 """
                 UPDATE collection_runs
-                SET status = ?, progress = ?, current_course = NULL,
+                SET status = ?, scope_complete = ?, progress = ?, current_course = NULL,
                     total_courses = ?, processed_courses = ?,
                     failed_courses = ?, assignment_count = ?,
                     submittable_count = ?, error = ?, errors_json = ?,
@@ -1252,6 +1299,7 @@ class Database:
                 """,
                 (
                     status,
+                    int(scope_complete and status == "success" and failed_courses == 0 and processed_courses == total_courses),
                     100 if status in {"success", "partial"} else 0,
                     total_courses,
                     processed_courses,
@@ -2430,6 +2478,7 @@ class Database:
     SENSITIVE_SETTING_FIELDS = {
         "weixin_binding": ("token", "context_token"),
         "attendance_relay": ("admin_secret",),
+        "attendance_link_key": ("key",),
     }
 
     @staticmethod

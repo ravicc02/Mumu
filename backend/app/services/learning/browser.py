@@ -12,6 +12,7 @@ from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from ..assignments import chaoxing
 from ..assignments.quiz_adapter import extract_questions, fill_answers, submit_answers
+from ..platforms.chaoxing_courses import CourseSelection
 from ..runtime.browser import chrome_executable, COURSE_BROWSER_ARGS, TaskBrowserProfile
 from ..runtime.screenshots import capture_screenshot_segments
 from .live import LiveBrowserChannel
@@ -137,9 +138,11 @@ class LearningBrowser:
         if not frame or not frame.get("src"): raise RuntimeError("登录状态未通过课程中心核验，请刷新 Cookie")
         target = chaoxing._normalize_course_list_url(urljoin(url, frame["src"]))
         url, html = await chaoxing._fetch_student_course_list(self.page, target)
-        courses = [course for course in chaoxing._parse_courses(html, url) if course["startDate"].startswith(f"{year}-") and not course["ended"]]
-        if not courses: raise RuntimeError(f"没有找到 {year} 年开课且仍开放的课程")
-        return [{**course, "semester": chaoxing._semester_for(course["startDate"])} for course in courses]
+        selection = await chaoxing.select_student_courses(
+            self.context, chaoxing._parse_courses(html, url), year, allow_fallback=True)
+        return CourseSelection(
+            [{**course, 'semester': chaoxing._semester_for(course['startDate'])} for course in selection.courses],
+            selection.fallback, selection.unavailable)
 
     async def navigate(self, url):
         if self.authenticate:

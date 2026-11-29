@@ -1,6 +1,6 @@
 {
   "name": "mumu-desktop",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Mumu local Windows learning task workspace",
   "homepage": "https://github.com/ravicc02/Mumu",
   "author": "Mumu Contributors",
@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5174 && electron .\"",
     "web": "vite",
+    "web:hosted": "node scripts/preview-hosted.mjs",
     "test": "node --test test/*.test.mjs",
     "prebuild:web": "node ../scripts/version.mjs check",
     "build:web": "vite build",
@@ -48,7 +49,7 @@
       "dist/**/*",
       "electron/**/*",
       "build/icon.png",
-      "product.json",
+      "product*.json",
       "package.json"
     ],
     "extraResources": [

@@ -78,9 +78,13 @@ def _controls_complete(unit: dict) -> bool:
     kind = unit.get("kind")
     if kind in {"single", "multiple"}:
         return bool(unit.get("options"))
-    if kind == "shared":
+    if kind in {"shared", "sort", "match"}:
         groups = unit.get("groups") or []
-        return bool(groups) and all(group.get("options") for group in groups)
+        return (
+            bool(groups)
+            and all(group.get("options") for group in groups)
+            and (kind == "shared" or unit.get("verification") == "hidden")
+        )
     if kind in {"long", "fill"}:
         return bool(unit.get("fields"))
     return False

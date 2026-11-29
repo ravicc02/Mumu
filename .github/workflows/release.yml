@@ -1,4 +1,4 @@
-name: Release
+name: Verify release source
 on:
   push:
     tags: ['v*']
@@ -8,10 +8,6 @@ on:
         description: Existing version tag (for example v0.6.0-rc.1)
         required: true
         type: string
-      publish:
-        description: Publish after building, smoke testing and verifying downloads
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -21,13 +17,10 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
-    permissions:
-      contents: write
     env:
       PYTHONUTF8: '1'
       PYTHONPATH: backend
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,14 +36,12 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: backend/requirements.txt
-      - name: Validate clean source and editable release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Validate public release source
         shell: pwsh
         run: |
           node scripts/release.mjs check --release --tag $env:RELEASE_TAG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/github-release.mjs guard $env:RELEASE_TAG
+          node scripts/check-private-boundary.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run audit:source
       - run: npm --prefix desktop ci
@@ -86,7 +77,7 @@ jobs:
           node scripts/release.mjs verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-${{ inputs.tag || github.ref_name }}
+          name: open-source-windows-${{ inputs.tag || github.ref_name }}
           retention-days: 7
           if-no-files-found: error
           path: |
@@ -96,22 +87,14 @@ jobs:
             desktop/release/RELEASE_NOTES.md
             desktop/release/build-environment.txt
             desktop/release/smoke-result.json
-      - name: Create or update draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: node scripts/github-release.mjs draft $env:RELEASE_TAG
   linux:
     needs: windows
     runs-on: ubuntu-22.04
     timeout-minutes: 75
-    permissions:
-      contents: write
     env:
       PYTHONUTF8: '1'
       PYTHONPATH: backend
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,12 +114,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libsecret-1-0 libsecret-1-dev libsecret-tools gnome-keyring dbus-x11 libgtk-3-0 libnss3 libxss1 libxtst6 libnotify4 libgbm1 libasound2 xdg-utils xvfb xauth weston dpkg
-      - name: Validate clean source and editable release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Validate public release source
         run: |
           node scripts/release.mjs check --release --tag "$RELEASE_TAG"
-          node scripts/github-release.mjs guard "$RELEASE_TAG"
+          node scripts/check-private-boundary.mjs
           npm run audit:source
       - run: npm --prefix desktop ci
       - run: python -m pip install -r backend/requirements.txt
@@ -161,7 +142,7 @@ jobs:
           node scripts/release-linux.mjs verify --dir desktop/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-${{ inputs.tag || github.ref_name }}
+          name: open-source-linux-${{ inputs.tag || github.ref_name }}
           retention-days: 7
           if-no-files-found: error
           path: |
@@ -172,10 +153,6 @@ jobs:
             desktop/release/RELEASE_NOTES.md
             desktop/release/build-environment-linux-x64.txt
             desktop/release/smoke-linux-result.json
-      - name: Add Linux assets to the release draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/github-release.mjs linux-draft "$RELEASE_TAG"
 
   linux-install-ubuntu24:
     needs: linux
@@ -185,7 +162,6 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONPATH: backend
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,7 +181,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$GITHUB_RUN_ID" --name "linux-$RELEASE_TAG" --dir desktop/release
+          gh run download "$GITHUB_RUN_ID" --name "open-source-linux-$RELEASE_TAG" --dir desktop/release
           node scripts/release-linux.mjs verify --dir desktop/release
       - name: Install desktop session and deb dependencies
         run: |
@@ -220,33 +196,3 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: desktop/release/smoke-linux-result.json
-
-  publish:
-    needs: [windows, linux, linux-install-ubuntu24]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-          fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: windows-${{ inputs.tag || github.ref_name }}
-          path: desktop/release
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: linux-${{ inputs.tag || github.ref_name }}
-          path: desktop/release
-      - name: Publish verified Windows and Linux assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/github-release.mjs publish "$RELEASE_TAG"

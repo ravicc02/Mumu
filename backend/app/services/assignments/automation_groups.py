@@ -149,8 +149,19 @@ def _public_group(database, group: dict) -> dict:
         counts = {
             row["state"]: int(row["count"])
             for row in connection.execute(
-                "SELECT state,COUNT(*) AS count FROM assignment_auto_group_items "
-                "WHERE group_id=? GROUP BY state",
+                """SELECT CASE
+                    WHEN items.state <> 'queued' THEN items.state
+                    WHEN jobs.status IN ('queued','running','paused','stopping') THEN 'queued'
+                    WHEN jobs.status = 'completed' THEN 'completed'
+                    WHEN jobs.status = 'needs_intervention' THEN 'review'
+                    ELSE 'failed'
+                  END AS state, COUNT(*) AS count
+                  FROM assignment_auto_group_items AS items
+                  LEFT JOIN jobs ON items.state='queued' AND jobs.id = (
+                    SELECT j.id FROM jobs AS j WHERE j.assignment_id=items.assignment_id
+                    ORDER BY j.attempt DESC, j.created_at DESC LIMIT 1
+                  )
+                  WHERE items.group_id=? GROUP BY 1""",
                 (group["id"],),
             )
         }
@@ -160,6 +171,7 @@ def _public_group(database, group: dict) -> dict:
         "scan_interval_seconds": GROUP_SCAN_INTERVAL_SECONDS,
         "pending_count": counts.get("pending", 0),
         "queued_count": counts.get("queued", 0),
+        "review_count": counts.get("review", 0),
         "skipped_count": counts.get("skipped", 0),
         "failed_count": counts.get("failed", 0),
     }
@@ -420,9 +432,9 @@ def mark_scan_finished(database, identifier: str, *, status: str, error: str = "
     now = utc_now()
     with database.connect() as connection:
         connection.execute(
-            """UPDATE assignment_auto_groups SET last_status=?,last_error=?,updated_at=?
+            """UPDATE assignment_auto_groups SET last_status=?,last_error=?,last_scan_at=?,updated_at=?
               WHERE id=?""",
-            (status, str(error)[:500], now, identifier),
+            (status, str(error)[:500], now, now, identifier),
         )
 
 

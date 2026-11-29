@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed, defineAsyncComponent, ref, watch } from "vue";
 import { ArrowUpRight, BookOpen, Check, ClipboardList, Ellipsis, Layers3, LogIn, Search, Trash2 } from "@lucide/vue";
 import PlatformLogo from "./PlatformLogo.vue";
 import AccountAvatar from "../../accounts/components/AccountAvatar.vue";
@@ -16,7 +16,14 @@ const props = defineProps({
   isBusy: { type: Function, default: () => false },
 });
 const emit = defineEmits(["update:modelValue", "add", "authorize", "delete", "menu", "menu-keydown", "assignments", "learning", "confirm-authorization"]);
-const query = ref(""), filter = ref("all");
+const query = ref(""), filter = ref("all"), view = ref("accounts");
+// 服务端授权面板由私有层提供；公开版没有该文件时不显示相关入口。
+const hostedPanelLoader = Object.values(import.meta.glob("../../hosted/HostedAccountPanel.vue"))[0];
+const HostedAccountPanel = hostedPanelLoader ? defineAsyncComponent(hostedPanelLoader) : null;
+const hostedAvailable = Boolean(window.desktopApi?.hosted && HostedAccountPanel);
+const viewTabs = computed(() => hostedAvailable && props.modelValue === "chaoxing"
+  ? [{ value: "accounts", label: "授权记录" }, { value: "hosted", label: "授权链接" }]
+  : []);
 const platform = computed(() => props.platforms.find(item => item.name === props.modelValue));
 const records = computed(() => props.accounts.filter(item => item.platform === props.modelValue));
 const readyCount = computed(() => records.value.filter(item => item.status === "ready").length);
@@ -32,7 +39,7 @@ const label = status => ({ ready: "已授权", new: "待授权", authorizing: "�
 const authorizing = account => props.loginAccountId === account.id || ["authorizing", "waiting"].includes(account.status);
 const badgeStatus = account => authorizing(account) ? "authorizing" : account.status === "ready" ? "ready" : account.status === "login_error" ? "failed" : "waiting";
 const date = value => value ? new Date(value).toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : "尚未授权";
-watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; });
+watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; view.value = "accounts"; });
 </script>
 
 <template>
@@ -56,8 +63,12 @@ watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; })
             </div>
           </div>
         </div>
-        <StatefulButton label="授权账号" :status="platform ? 'idle' : 'disabled'" @click="emit('add', modelValue)" />
+        <div class="platform-heading-actions">
+          <StatefulButton v-if="view !== 'hosted'" label="授权账号" :status="platform ? 'idle' : 'disabled'" @click="emit('add', modelValue)" />
+        </div>
       </header>
+      <Tabs v-if="viewTabs.length" v-model="view" :items="viewTabs" label="平台视图" class="platform-view-tabs" />
+      <template v-if="view === 'accounts'">
       <section class="platform-record-panel" aria-label="授权记录">
       <div class="platform-account-tools">
         <div class="platform-record-title"><h2>授权记录</h2><span class="count">{{ records.length }}</span><span v-if="pendingCount" class="platform-pending-hint">{{ pendingCount }} 个待处理</span></div>
@@ -88,6 +99,8 @@ watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; })
         <div v-else class="empty-state"><Layers3 :size="30" /><h3>{{ query || filter !== 'all' ? '没有匹配的账号' : '暂无授权账号' }}</h3><button v-if="query || filter !== 'all'" class="button light" type="button" @click="query = ''; filter = 'all'">清除筛选</button><button v-else class="button dark" type="button" @click="emit('add', modelValue)"><LogIn :size="14" />授权</button></div>
       </div>
       </section>
+      </template>
+      <component :is="HostedAccountPanel" v-else-if="HostedAccountPanel" />
     </section>
   </main>
 </template>
@@ -109,6 +122,8 @@ watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; })
 .platform-accounts { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 28px 32px; }
 .platform-accounts-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-bottom: 24px; border-bottom: 1px solid var(--line); }
 .platform-accounts-heading > div { display: flex; align-items: center; gap: 12px; }
+.platform-heading-actions { flex-shrink: 0; }
+.platform-view-tabs { margin-top: 16px; align-self: flex-start; }
 .platform-heading-identity { min-width: 0; }
 .platform-heading-copy { display: grid; gap: 4px; min-width: 0; }
 .platform-accounts-heading h1 { font-size: var(--page-title); line-height: 1.25; font-weight: 600; }

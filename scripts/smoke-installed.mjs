@@ -32,8 +32,9 @@ try {
   app = await _electron.launch({executablePath:executable,args:['--no-sandbox','--user-data-dir='+profileRoot],cwd:installRoot,
     env:{...process.env,MUMU_DATA:dataRoot},timeout:60000});
   const page = await app.firstWindow(); page.setDefaultTimeout(60000);
-  await page.getByRole('heading',{name:'准备浏览器环境',exact:true}).waitFor();
-  await page.waitForFunction(()=>!document.querySelector('.startup-footer .button.dark')?.disabled);
+  await page.locator('.launch-experience').waitFor({state:'hidden'});
+  const authState = await page.evaluate(()=>window.desktopApi.auth.state());
+  assert.equal(authState.status,'unavailable','Public build must start without a configured login service.');
   const state = await page.evaluate(()=>window.desktopApi.bootstrapState());
   assert.equal(state.status,'ready'); assert.equal(state.backendReady,true);
   assert.equal(state.items.find(item=>item.id==='runtime').installable,false);
@@ -43,7 +44,6 @@ try {
   backendPid = Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"Get-NetTCPConnection -LocalPort 8877 -State Listen | Select-Object -First 1 -ExpandProperty OwningProcess"],{encoding:'utf8'}).trim());
   await fs.mkdir(path.join(root,'.runtime/installed-smoke'),{recursive:true});
   await page.screenshot({path:path.join(root,'.runtime/installed-smoke/environment.png')});
-  await page.getByRole('button',{name:'下一步',exact:true}).click();
   await page.getByRole('heading',{name:'连接模型服务',exact:true}).waitFor();
   await page.getByRole('button',{name:'稍后配置',exact:true}).click();
   await page.getByRole('heading',{name:'授权学习平台',exact:true}).waitFor();

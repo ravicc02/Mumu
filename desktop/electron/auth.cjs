@@ -15,7 +15,7 @@ function resolveOrigin(product, env = process.env, packaged = true) {
   const url = new URL(candidate);
   const loopback = ["127.0.0.1", "localhost"].includes(url.hostname);
   const schemeAllowed = url.protocol === "https:" || (!packaged && loopback && url.protocol === "http:");
-  if (!schemeAllowed || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("官网地址无效");
+  if (!schemeAllowed || (!product.website && !loopback) || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("官网地址无效");
   return url.origin;
 }
 
@@ -37,12 +37,13 @@ function resultPage(title, message) {
     + `<main><h1>${escape(title)}</h1><p>${escape(message)}</p></main></html>`;
 }
 
-function createAuth({ origin, dataRoot, safeStorage, fetch: request = fetch, openExternal, notify = () => {}, now = Date.now, loginTimeoutMs = LOGIN_TIMEOUT_MS }) {
-  const file = path.join(dataRoot, sessionFile);
+function createAuth({ origin, dataRoot, isolateSession = false, safeStorage, fetch: request = fetch, openExternal, notify = () => {}, now = Date.now, loginTimeoutMs = LOGIN_TIMEOUT_MS }) {
+  const filename = isolateSession ? `auth-dev-${crypto.createHash('sha256').update(origin).digest('hex')}.json` : sessionFile;
+  const file = path.join(dataRoot, filename);
   let token = null, expiresAt = 0, user = null, mode = "signed-out", error = "";
   let pending = null;
 
-  const canPersist = () => Boolean(safeStorage?.isEncryptionAvailable?.());
+  const canPersist = () => Boolean(safeStorage?.isEncryptionAvailable?.()) && safeStorage?.getSelectedStorageBackend?.() !== "basic_text";
   const state = () => ({ status: mode, user, error, persistent: canPersist() });
   const emit = () => { notify(state()); return state(); };
 
@@ -93,14 +94,19 @@ function createAuth({ origin, dataRoot, safeStorage, fetch: request = fetch, ope
     return emit();
   }
 
-  async function complete(code, verifier) {
+  async function complete(code, verifier, session) {
     const response = await call("/api/auth/token", { method: "POST", body: JSON.stringify({ code, verifier }) });
     const body = await response.json().catch(() => ({}));
     if (!response.ok || !body.token || !body.user?.email) throw new Error(body.error || "登录服务没有返回有效的凭据");
+    if (pending !== session) {
+      await call("/api/auth/logout", { method: "POST", headers: { Authorization: "Bearer " + body.token } }).catch(() => {});
+      return false;
+    }
     token = body.token; expiresAt = Number(body.expires_at) || now() / 1000 + 86400;
     user = { id: String(body.user.id), email: String(body.user.email) };
     persist();
     mode = "signed-in"; error = "";
+    return true;
   }
 
   function handler(session, port) {
@@ -116,13 +122,16 @@ function createAuth({ origin, dataRoot, safeStorage, fetch: request = fetch, ope
       if (pending !== session || session.used) { send(410, "登录已结束", "请回到 Mumu 重新发起登录。"); return; }
       session.used = true;
       try {
-        await complete(url.searchParams.get("code"), session.verifier);
+        if (!await complete(url.searchParams.get("code"), session.verifier, session)) {
+          send(410, "登录已结束", "请回到 Mumu 重新发起登录。");
+          return;
+        }
         send(200, "登录成功", "可以关闭此页面，回到 Mumu 继续使用。");
         stopPending();
         emit();
       } catch (failure) {
         send(400, "登录没有完成", "请回到 Mumu 重新发起登录。");
-        fail(failure.name === "TimeoutError" ? "连接登录服务超时，请重试。" : failure.message);
+        if (pending === session) fail(failure.name === "TimeoutError" ? "连接登录服务超时，请重试。" : failure.message);
       }
     };
   }
@@ -167,12 +176,20 @@ function createAuth({ origin, dataRoot, safeStorage, fetch: request = fetch, ope
 
   async function logout() {
     stopPending();
-    const previous = token;
+    if (token) {
+      try {
+        const response = await call("/api/auth/logout", { method: "POST", headers: { Authorization: "Bearer " + token } });
+        if (!response.ok && response.status !== 401) throw new Error("revoke");
+      } catch {
+        // 服务端撤销未确认时保留凭据，允许用户重试，不谎报退出成功。
+        mode = "signed-in";
+        error = "退出登录未完成，请检查网络后重试。";
+        return emit();
+      }
+    }
     forget();
     mode = "signed-out"; error = "";
-    emit();
-    if (previous) await call("/api/auth/logout", { method: "POST", headers: { Authorization: "Bearer " + previous } }).catch(() => {});
-    return state();
+    return emit();
   }
 
   // 启动后向服务端确认令牌仍有效；离线时保留本地登录状态。
@@ -190,7 +207,19 @@ function createAuth({ origin, dataRoot, safeStorage, fetch: request = fetch, ope
   }
 
   load();
-  return { state, login, cancel, guest, logout, refresh, dispose: stopPending };
+  // 仅供主进程的闭源运行桥接使用，绝不把令牌作为 IPC 返回值。
+  async function hostedRequest(route, method = "GET", body) {
+    if (mode !== "signed-in" || !token) throw new Error("请先登录 Mumu");
+    if (!route.startsWith("/api/hosted/")) throw new Error("托管请求地址无效");
+    const response = await call(route, { method, headers: { Authorization: "Bearer " + token },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const result = await response.json().catch(() => ({}));
+    if (response.status === 401) { forget(); mode = "signed-out"; error = "登录已失效，请重新登录。"; emit(); }
+    if (!response.ok) throw new Error(result.detail || result.error || "托管请求失败，请重试");
+    return result;
+  }
+  return { state, login, cancel, guest, logout, refresh, hostedRequest,
+    runtimeEnvironment: runtime => runtime.environment(state(), token), dispose: stopPending };
 }
 
 // 没有配置登录服务：状态固定为 unavailable，渲染进程据此隐藏登录门与账户入口。

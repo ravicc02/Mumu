@@ -9,12 +9,48 @@ from browser_use.llm.messages import SystemMessage, UserMessage
 from pydantic import BaseModel, Field
 
 
+POSITIONAL_CONTROLS_SCRIPT = r"""
+  const positionalControls = (root, kind) => {
+    const sections = root.querySelectorAll(kind === 'sort' ? '.sortQuesSelect' : '.matching .thirdUlList');
+    if (sections.length !== 1) return [];
+    const section = sections[0];
+    const wrappers = [...section.querySelectorAll(kind === 'sort' ? '.matchSelect' : '.lineOption .matchSelect')];
+    if (section.querySelectorAll('select').length !== wrappers.length) return [];
+    const controls = wrappers.map((wrapper, index) => {
+      const selects = wrapper.querySelectorAll('select.dept_select');
+      const select = selects[0];
+      const trigger = wrapper.querySelector('.chosen-single');
+      const row = wrapper.closest(kind === 'sort' ? 'li' : '.lineOption');
+      const position = kind === 'sort' ? index + 1 : Number(row?.getAttribute('index'));
+      if (selects.length !== 1 || select.matches(':disabled') || select.multiple || !trigger?.getClientRects().length
+          || trigger.closest('.chosen-disabled,[aria-disabled="true"],[inert]') || !Number.isSafeInteger(position) || position < 1) return null;
+      const options = [...select.options].filter(option => /^[A-Z]$/.test(option.value)
+        && !option.matches(':disabled,[hidden]') && option.style.display !== 'none');
+      if (!options.length || new Set(options.map(option => option.value)).size !== options.length) return null;
+      return { wrapper, select, trigger, position, options, row };
+    });
+    if (controls.some(control => !control)) return [];
+    controls.sort((a, b) => a.position - b.position);
+    return controls.every((control, index) => control.position === index + 1) ? controls : [];
+  };
+  const positionalAnswer = (root, kind) => {
+    const serializer = kind === 'sort' ? window.setSortQuesAnswer : window.setConnLineAnswer;
+    const type = kind === 'sort' ? '13' : '11';
+    const markers = [...root.querySelectorAll('input[name^="answertype"]')].filter(input => input.value === type);
+    const hidden = markers[0]?.previousElementSibling;
+    return markers.length === 1 && hidden?.matches('input[type="hidden"][id^="answer"]')
+      && typeof serializer === 'function' ? { hidden, serializer } : null;
+  };
+"""
+
+
 EXTRACT_QUESTIONS_SCRIPT = r"""
 () => {
+""" + POSITIONAL_CONTROLS_SCRIPT + r"""
   const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
   const promptText = (root) => {
     const copy = root.cloneNode(true);
-    copy.querySelectorAll("script,style,textarea,input,button,select,iframe,.colorShallow,.read_type,.question-type,[data-mumu-option],.edui-editor,.edui-toolbar,[contenteditable=true]").forEach(node => node.remove());
+    copy.querySelectorAll("script,style,textarea,input,button,select,iframe,.colorShallow,.read_type,.question-type,[data-mumu-option],.chosen-container,.edui-editor,.edui-toolbar,[contenteditable=true]").forEach(node => node.remove());
     return clean(copy.textContent);
   };
   const fileControls = (root) => {
@@ -31,6 +67,8 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
     if (text.includes("多选题")) return "multiple";
     if (text.includes("填空题")) return "fill";
     if (text.includes("简答题")) return "long";
+    if (text.includes("排序题")) return "sort";
+    if (text.includes("连线题")) return "match";
     if (hasOptions) return "single";
     if (fieldCount > 0) return "long";
     return "unknown";
@@ -44,7 +82,9 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
   };
   const annotateOption = (element, key, label) => {
     const normalizedKey = clean(key);
-    if (!normalizedKey) return null;
+    // The radio wrapper and its data-bearing span can represent the same choice.
+    if (!normalizedKey || element.closest('[data-mumu-option]')
+      || element.querySelector('[data-mumu-option]')) return null;
     element.setAttribute("data-mumu-option", normalizedKey);
     return {
       key: normalizedKey,
@@ -74,10 +114,12 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
         || element.closest('[aria-disabled="true"],[inert]')) return;
       const key = clean(element.getAttribute("data"));
       if (!key || seen.has(key)) return;
-      seen.add(key);
       const parentText = clean(element.parentElement?.innerText || element.innerText);
       const option = annotateOption(element, key, parentText);
-      if (option) result.push(option);
+      if (option) {
+        seen.add(key);
+        result.push(option);
+      }
     });
     return result;
   };
@@ -103,9 +145,11 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
         || (/^[A-F]$/i.test(rawValue) ? rawValue.toUpperCase() : "")
         || String.fromCharCode(65 + index);
       if (!key || seen.has(key)) return;
-      seen.add(key);
       const option = annotateOption(element, key, text);
-      if (option) result.push(option);
+      if (option) {
+        seen.add(key);
+        result.push(option);
+      }
     });
     return result;
   };
@@ -146,18 +190,24 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
   });
 
   questionNodes.forEach((root, questionIndex) => {
+    root.querySelectorAll('[data-mumu-option]').forEach(option => option.removeAttribute('data-mumu-option'));
+    root.removeAttribute('data-mumu-hidden-id');
     const rawQid = String(root.id || "").replace("question", "")
       || clean(root.getAttribute("data-qid") || root.getAttribute("data"))
       || `video${questionIndex + 1}`;
     const qid = String(questionIndex + 1);
     const heading = root.querySelector("h3,.ans-videoquiz-title,.Zy_TItle");
-    const type = clean(heading?.querySelector(".colorShallow")?.innerText
-      || root.getAttribute("data-type")
-      || root.querySelector(".read_type,.question-type")?.innerText
-      || "");
     const questionText = clean(
       heading?.innerText || root.innerText.slice(0, 1200)
     );
+    const explicitType = clean(heading?.querySelector(".colorShallow")?.innerText
+      || root.getAttribute("data-type")
+      || root.querySelector(".read_type,.question-type")?.innerText
+      || "");
+    const sortStructure = root.querySelector('.sortQuesSelect') && root.querySelector('input[name^="answertype"][value="13"]');
+    const matchStructure = root.querySelector('.matching .thirdUlList') && root.querySelector('input[name^="answertype"][value="11"]');
+    const positionalType = sortStructure && !matchStructure ? '排序题' : matchStructure && !sortStructure ? '连线题' : '';
+    const type = explicitType || questionText.match(/【(排序题|连线题)】/)?.[1] || positionalType;
     const question = {
       question_id: qid,
       question_no: questionIndex + 1,
@@ -241,7 +291,10 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
         const kind = questionKind(choiceType, options.length > 0, fields.length);
         root.setAttribute("data-mumu-unit", unitId);
         root.setAttribute("data-mumu-kind", kind);
-        const hiddenId = clean(root.querySelector("input[id^='answer']")?.id || "");
+        const positional = ['sort', 'match'].includes(kind);
+        const controls = positional ? positionalControls(root, kind) : [];
+        const hiddenId = positional ? positionalAnswer(root, kind)?.hidden.id || ''
+          : clean(root.querySelector("input[id^='answer']")?.id || "");
         annotateHiddenAnswer(root, hiddenId);
         const unit = {
           unit_id: unitId,
@@ -249,12 +302,16 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
           question_no: questionIndex + 1,
           type,
           kind,
-          text: clean(root.innerText).slice(0, 2400),
-          options,
-          groups: [],
+          text: (positional ? promptText(root) : clean(root.innerText)).slice(0, 2400),
+          options: positional ? [] : options,
+          groups: controls.map(({ position, options, row }) => ({
+            index: position - 1,
+            text: kind === 'sort' && row ? promptText(row) : String(position),
+            options: options.map(option => option.value),
+          })),
           fields,
           verification: hiddenId ? "hidden" : "selection",
-          expected_values: kind === "single" ? 1
+          expected_values: positional ? controls.length : kind === "single" ? 1
             : kind === "multiple" ? options.length
             : fields.length,
         };
@@ -277,6 +334,11 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
       unit.filled = Boolean(hidden?.value?.trim()) || [...root.querySelectorAll('[data-mumu-option]')].some(isSelected);
     } else if (unit.kind === 'shared') {
       unit.filled = unit.groups.length > 0 && [...root.querySelectorAll('.B-answerCon')].every(group => [...group.querySelectorAll('[data-mumu-option]')].some(isSelected));
+    } else if (['sort', 'match'].includes(unit.kind)) {
+      const controls = positionalControls(root, unit.kind);
+      const values = controls.map(({ select }) => select.value);
+      unit.filled = controls.length > 0 && controls.every(({ options }, index) => options.some(option => option.value === values[index]))
+        && (unit.kind !== 'sort' || new Set(values).size === values.length);
     } else {
       unit.filled = unit.fields.length > 0 && unit.fields.every(field => {
         const textarea = [...root.querySelectorAll('[data-mumu-field]')].find(node => Number(node.getAttribute('data-mumu-field')) === field.index);
@@ -309,6 +371,7 @@ EXTRACT_QUESTIONS_SCRIPT = r"""
 
 FILL_ANSWERS_SCRIPT = r"""
 (async (answersJson) => {
+""" + POSITIONAL_CONTROLS_SCRIPT + r"""
   const clean = (value) => String(value || "").trim();
   const answers = JSON.parse(answersJson);
   const byId = new Map(
@@ -359,6 +422,36 @@ FILL_ANSWERS_SCRIPT = r"""
     const questionId = questionRoot?.id?.replace("question", "") || "";
     if (values.some((value) => clean(value))) {
       if (questionId) answeredQuestionIds.add(questionId);
+    }
+    if (['sort', 'match'].includes(kind)) {
+      const controls = positionalControls(root, kind);
+      const answer = positionalAnswer(root, kind);
+      const keys = values.map(clean);
+      const choices = controls.map(({ options }, index) => options.find(option => option.value === keys[index]));
+      const valid = Boolean(answer && controls.length && keys.length === controls.length && choices.every(Boolean)
+        && (kind !== 'sort' || new Set(keys).size === keys.length));
+      const result = { unit_id: unitId, kind, values, checked: [], hidden_value: '', controls_verified: false };
+      results.push(result);
+      if (!valid) return;
+
+      for (const [index, { wrapper, select, trigger }] of controls.entries()) {
+        if (select.value === keys[index]) continue;
+        const open = () => trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        if (!trigger.closest('.chosen-with-drop')) open();
+        const option = [...wrapper.querySelectorAll('.chosen-results .active-result')].find(item =>
+          item.getClientRects().length && clean(item.textContent) === clean(choices[index].textContent));
+        if (!option) { open(); return; }
+        option.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+        if (select.value !== keys[index]) return;
+      }
+      result.checked = controls.map(({ select }) => select.value);
+      result.controls_verified = controls.every(({ select, trigger }, index) =>
+        select.value === keys[index] && clean(trigger.querySelector('span')?.textContent) === clean(choices[index].textContent));
+      if (result.controls_verified) {
+        answer.serializer.call(window);
+        result.hidden_value = answer.hidden.value || '';
+      }
+      return;
     }
     if (kind === "shared") {
       values.forEach((value, index) => {
@@ -475,6 +568,7 @@ FILL_ANSWERS_SCRIPT = r"""
       const requiresHidden = Boolean(unit.getAttribute('data-mumu-hidden-id'));
       const complete = result.kind === 'shared'
         ? result.values.length === unit.querySelectorAll('.B-answerCon').length && result.values.every(value => clean(value))
+        : ['sort', 'match'].includes(result.kind) ? result.controls_verified && Boolean(result.hidden_value)
         : ['single','multiple'].includes(result.kind) ? (!requiresHidden || Boolean(result.hidden_value)) && result.checked.length > 0
         : result.field_values.length > 0 && result.field_values.every(value => clean(value));
       unit.setAttribute('data-mumu-filled', String(complete));
@@ -628,6 +722,33 @@ class QuizAnswer(BaseModel):
 
 class QuizAnswerSheet(BaseModel):
     answers: list[QuizAnswer]
+
+
+def positional_choices_valid(unit: dict[str, Any], answer: QuizAnswer) -> bool:
+    keys = [value.strip() for value in answer.values]
+    groups = unit.get("groups") or []
+    return (
+        bool(groups)
+        and len(keys) == len(groups)
+        and all(key in group["options"] for key, group in zip(keys, groups))
+        and (unit["kind"] != "sort" or len(set(keys)) == len(keys))
+    )
+
+
+def positional_fill_verified(unit: dict[str, Any], answer: QuizAnswer, result: dict[str, Any]) -> bool:
+    expected = [value.strip() for value in answer.values]
+    if not positional_choices_valid(unit, answer) or not result.get("controls_verified") or result.get("checked") != expected:
+        return False
+    hidden = result.get("hidden_value") or ""
+    if unit["kind"] == "sort":
+        return hidden == "".join(expected)
+    try:
+        entries = json.loads(hidden)
+        return isinstance(entries, list) and [
+            (str(item["name"]), item["content"]) for item in entries
+        ] == [(str(index), key) for index, key in enumerate(expected, 1)]
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 async def extract_questions(page: Any) -> dict[str, Any]:
@@ -849,7 +970,9 @@ async def generate_answers(
 4. fill 按 field_count 返回每个空格的答案。
 5. long 返回一个完整、可直接提交的中文答案。
 6. shared 按 groups 顺序返回每组一个选项 key。
-7. 只使用题目给出的选项 key，不要自行创造 key。"""
+7. sort 按从前到后的顺序返回全部选项 key，每个 key 只用一次。
+8. match 按第一组数据的题号顺序，返回每一项在第二组数据中对应的选项 key。
+9. 只使用题目给出的选项 key，不要自行创造 key。"""
     user = (
         "请完成下面的全部题目，并严格按给定结构返回：\n"
         + json.dumps({"units": units}, ensure_ascii=False)
@@ -864,7 +987,7 @@ async def generate_answers(
         if "tool_calls" not in str(error).lower():
             raise
         fallback = await llm.ainvoke([
-            SystemMessage(content=system + "\n8. 直接返回 JSON 对象，不使用 Markdown 代码块或解释文字。"),
+            SystemMessage(content=system + "\n10. 直接返回 JSON 对象，不使用 Markdown 代码块或解释文字。"),
             UserMessage(content=user),
         ])
         return _answer_sheet_from_completion(fallback.completion)

@@ -101,7 +101,14 @@
 </tbody>
 </table>
 
+## Open-Source Edition and Official Edition
+
+- **Mumu Open-Source Edition** provides the complete source code for local operation on GitHub. The app backend, tasks, and data storage run locally. The source includes no official server configuration.
+- **Mumu Official Edition** runs after installation. The installer includes the Mumu website and attendance relay addresses. Sign in to use the official relay. In both editions, you configure your own model service, API key, and model.
+
 ## Getting Started
+
+The preconfigured Official Edition is in preparation. Use the steps below for existing Release installers.
 
 1. Download the Windows x64 installer, or the Linux x64 AppImage / amd64 deb experimental build, from [Releases](https://github.com/ravicc02/Mumu/releases).
 2. On first launch, review the environment check. Install missing dependencies when available, or use the displayed manual command if installation fails.

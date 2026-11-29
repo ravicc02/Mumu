@@ -8,7 +8,7 @@ class CourseSelection(BaseModel):
     course_ids: list[str] = Field(max_length=100)
 
 
-def router(database_provider, guard_idle, collection_lock):
+def router(database_provider, guard_collection, collection_lock):
     api = APIRouter(tags=["platform-courses"])
 
     def account(identifier):
@@ -27,7 +27,7 @@ def router(database_provider, guard_idle, collection_lock):
     @api.post("/api/accounts/{identifier}/courses/collect")
     async def collect_courses(identifier: str):
         database,_ = account(identifier)
-        guard_idle(identifier)
+        guard_collection(identifier)
         try:
             async with collection_lock(identifier): return await discover_courses(database,identifier)
         except RuntimeError as error: raise HTTPException(409,str(error)) from error

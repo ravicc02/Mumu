@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 from PIL import Image
@@ -33,7 +33,8 @@ GROUP_IDLE_POLL_SECONDS = 1.0
 GROUP_ACTIVE_POLL_SECONDS = 0.35
 GROUP_STATUS_CACHE_IDLE_SECONDS = 0.9
 GROUP_STATUS_CACHE_ACTIVE_SECONDS = 0.25
-OFFICIAL_RELAY_BASE_URL = 'https://xxt.raviportfolio.cc'
+# 官方地址仅由对应发行版注入。
+OFFICIAL_RELAY_BASE_URL = os.environ.get('MUMU_OFFICIAL_RELAY_BASE_URL', '').strip().rstrip('/')
 RELAY_MODE_OFFICIAL = 'official'
 RELAY_MODE_CUSTOM = 'custom'
 
@@ -144,8 +145,19 @@ class RelayStore:
                 capture_token TEXT, captured_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS group_runs_group ON group_runs(group_id,created_at DESC);
             ''')
+            for table in ('sessions', 'groups'):
+                columns = {row['name'] for row in database.execute(f'PRAGMA table_info({table})')}
+                if 'owner_id' not in columns:
+                    database.execute(f"ALTER TABLE {table} ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
 
-    def create(self, *, summary, items, base_url, minutes=10, pin='', purpose='qr'):
+    def belongs_to(self, kind, identifier, owner_id):
+        table = 'groups' if kind == 'group' else 'sessions'
+        with self.connect() as database:
+            return database.execute(
+                f'SELECT 1 FROM {table} WHERE id=? AND owner_id=?', (identifier, owner_id),
+            ).fetchone() is not None
+
+    def create(self, *, summary, items, base_url, minutes=10, pin='', purpose='qr', owner_id=''):
         identifier = uuid.uuid4().hex
         token = secrets.token_urlsafe(32)
         now = time.time()
@@ -168,10 +180,10 @@ class RelayStore:
         with self.connect() as database:
             database.execute('''INSERT INTO sessions(
                 id,token_hash,pin_hash,base_url,expires_at,status,summary_json,items_json,
-                capture_token,captured_at,capture_claimed,revoked,created_at,updated_at)
-              VALUES(?,?,?,?,?,'waiting',?,?,NULL,NULL,0,0,?,?)''',
+                capture_token,captured_at,capture_claimed,revoked,created_at,updated_at,owner_id)
+              VALUES(?,?,?,?,?,'waiting',?,?,NULL,NULL,0,0,?,?,?)''',
               (identifier, _sha256(token), _sha256(pin) if pin else None, base_url.rstrip('/'), expires_at,
-               json.dumps(clean_summary, ensure_ascii=False), json.dumps(clean_items, ensure_ascii=False), now, now))
+               json.dumps(clean_summary, ensure_ascii=False), json.dumps(clean_items, ensure_ascii=False), now, now, owner_id))
         return {
             'id': identifier, 'token': token, 'url': base_url.rstrip('/') + '/qr/#' + token,
             'expires_at': expires_at, 'requires_pin': bool(pin),
@@ -268,7 +280,7 @@ class RelayStore:
             'requires_pin': bool(record['pin_hash']), 'unlocked': not record['pin_hash'] or unlocked,
         }
 
-    def create_group(self, *, name, items, base_url, pin=''):
+    def create_group(self, *, name, items, base_url, pin='', owner_id=''):
         identifier = uuid.uuid4().hex
         token = secrets.token_urlsafe(32)
         now = time.time()
@@ -281,10 +293,10 @@ class RelayStore:
         } for item in items[:100]]
         with self.connect() as database:
             database.execute('''INSERT INTO groups(
-                id,token_hash,name,pin_hash,participants_json,base_url,revoked,created_at,updated_at)
-              VALUES(?,?,?,?,?,?,0,?,?)''',
+                id,token_hash,name,pin_hash,participants_json,base_url,revoked,created_at,updated_at,owner_id)
+              VALUES(?,?,?,?,?,?,0,?,?,?)''',
               (identifier, _sha256(token), str(name or '')[:80], _sha256(pin) if pin else None,
-               json.dumps(participants, ensure_ascii=False), base_url.rstrip('/'), now, now))
+               json.dumps(participants, ensure_ascii=False), base_url.rstrip('/'), now, now, owner_id))
         return {
             'id': identifier, 'token': token, 'url': base_url.rstrip('/') + '/qr/#' + token,
             'requires_pin': bool(pin), 'persistent': True,
@@ -533,8 +545,30 @@ class RelayCaptureRequest(BaseModel):
     source: str = Field(default='image', pattern=r'^(camera|image|paste)$')
 
 
-def relay_app(store: RelayStore, admin_secret: str):
-    if len(str(admin_secret or '')) < 24:
+def verify_website_user(origin, *, transport=None):
+    target = urlsplit(origin)
+    if (target.scheme != 'https' or not target.hostname or target.username or target.password
+            or target.path not in {'', '/'} or target.query or target.fragment):
+        raise ValueError('官方中继身份核验地址必须是 HTTPS 来源')
+
+    async def verify(token):
+        try:
+            async with httpx.AsyncClient(timeout=5, transport=transport, follow_redirects=False) as client:
+                response = await client.get(origin.rstrip('/') + '/api/auth/me',
+                                            headers={'Authorization': 'Bearer ' + token})
+            if response.status_code in {401, 403}:
+                return None
+            if response.status_code != 200:
+                raise HTTPException(503, '暂时无法核验 Mumu 登录状态，请稍后重试')
+            return response.json()['user']['id']
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+            raise HTTPException(503, '暂时无法核验 Mumu 登录状态，请稍后重试') from error
+
+    return verify
+
+
+def relay_app(store: RelayStore, admin_secret: str, *, verify_user=None):
+    if verify_user is None and len(str(admin_secret or '')) < 24:
         raise RuntimeError('扫码中转服务管理密钥长度不足')
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     recent = {}
@@ -556,9 +590,23 @@ def relay_app(store: RelayStore, admin_secret: str):
         })
         return response
 
-    def admin_authorized(secret):
-        if not secret or not secrets.compare_digest(str(secret), str(admin_secret)):
-            raise HTTPException(401, '管理密钥无效')
+    async def write_owner(request: Request):
+        authorization = request.headers.get('authorization', '')
+        if authorization:
+            token = authorization.removeprefix('Bearer ')
+            if verify_user and token != authorization and 0 < len(token) <= 512:
+                owner_id = await verify_user(token)
+                if isinstance(owner_id, str) and re.fullmatch(r'[a-f0-9]{32}', owner_id):
+                    return owner_id
+            raise HTTPException(401, '请登录 Mumu 后使用官方中继')
+        secret = request.headers.get('x-mumu-share-secret', '')
+        if verify_user is None and secret and secrets.compare_digest(secret.encode(), str(admin_secret).encode()):
+            return ''
+        raise HTTPException(401, '中继授权无效')
+
+    def enforce_owner(kind, identifier, owner_id):
+        if owner_id and not store.belongs_to(kind, identifier, owner_id):
+            raise HTTPException(404, '扫码记录不存在')
 
     def token_authorized(request):
         header = request.headers.get('authorization', '')
@@ -624,24 +672,24 @@ def relay_app(store: RelayStore, admin_secret: str):
             raise HTTPException(422, str(error)) from error
 
     @app.post('/api/admin/groups')
-    async def admin_create_group(payload: RelayGroupCreateRequest, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_create_group(payload: RelayGroupCreateRequest, owner_id: str = Depends(write_owner)):
         base_url = os.environ.get('MUMU_PUBLIC_BASE_URL', '').strip().rstrip('/')
         if not base_url.startswith('https://'):
             raise HTTPException(503, '扫码中转服务未配置 HTTPS 公网地址')
         return store.create_group(
-            name=payload.name, items=payload.items, base_url=base_url, pin=payload.pin,
+            name=payload.name, items=payload.items, base_url=base_url, pin=payload.pin, owner_id=owner_id,
         )
 
     @app.get('/api/admin/groups')
-    async def admin_get_groups(ids: str = '', x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_get_groups(ids: str = '', owner_id: str = Depends(write_owner)):
         identifiers = list(dict.fromkeys(
             value for value in str(ids or '').split(',')
             if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', value)
         ))[:100]
         groups = []
         for identifier in identifiers:
+            if owner_id and not store.belongs_to('group', identifier, owner_id):
+                continue
             try:
                 status = store.public_group(
                     store.group_by_id(identifier),
@@ -660,8 +708,8 @@ def relay_app(store: RelayStore, admin_secret: str):
         return {'groups':groups}
 
     @app.get('/api/admin/groups/{identifier}')
-    async def admin_get_group(identifier: str, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_get_group(identifier: str, owner_id: str = Depends(write_owner)):
+        enforce_owner('group', identifier, owner_id)
         try:
             return store.public_group(store.group_by_id(identifier), unlocked=True, admin=True)
         except KeyError as error:
@@ -672,9 +720,9 @@ def relay_app(store: RelayStore, admin_secret: str):
         identifier: str,
         run_id: str,
         payload: RelayStatusRequest,
-        x_mumu_share_secret: str = Header(default=''),
+        owner_id: str = Depends(write_owner),
     ):
-        admin_authorized(x_mumu_share_secret)
+        enforce_owner('group', identifier, owner_id)
         try:
             return store.set_group_run_status(
                 identifier, run_id, payload.status, payload.items, payload.summary,
@@ -683,8 +731,8 @@ def relay_app(store: RelayStore, admin_secret: str):
             raise HTTPException(404, '扫码分组或运行记录不存在') from error
 
     @app.post('/api/admin/groups/{identifier}/revoke')
-    async def admin_revoke_group(identifier: str, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_revoke_group(identifier: str, owner_id: str = Depends(write_owner)):
+        enforce_owner('group', identifier, owner_id)
         store.revoke_group(identifier)
         return {'revoked': True}
 
@@ -692,9 +740,9 @@ def relay_app(store: RelayStore, admin_secret: str):
     async def admin_rename_group(
         identifier: str,
         payload: RelayGroupUpdateRequest,
-        x_mumu_share_secret: str = Header(default=''),
+        owner_id: str = Depends(write_owner),
     ):
-        admin_authorized(x_mumu_share_secret)
+        enforce_owner('group', identifier, owner_id)
         try:
             store.rename_group(identifier,payload.name)
         except KeyError as error:
@@ -705,9 +753,9 @@ def relay_app(store: RelayStore, admin_secret: str):
     async def admin_update_group_metadata(
         identifier: str,
         payload: RelayGroupMetadataRequest,
-        x_mumu_share_secret: str = Header(default=''),
+        owner_id: str = Depends(write_owner),
     ):
-        admin_authorized(x_mumu_share_secret)
+        enforce_owner('group', identifier, owner_id)
         try:
             store.update_group_participants(identifier, payload.items)
         except KeyError as error:
@@ -715,19 +763,18 @@ def relay_app(store: RelayStore, admin_secret: str):
         return {'id': identifier, 'updated': True}
 
     @app.post('/api/admin/sessions')
-    async def admin_create(payload: RelayCreateRequest, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_create(payload: RelayCreateRequest, owner_id: str = Depends(write_owner)):
         base_url = os.environ.get('MUMU_PUBLIC_BASE_URL', '').strip().rstrip('/')
         if not base_url.startswith('https://'):
             raise HTTPException(503, '扫码中转服务未配置 HTTPS 公网地址')
         return store.create(
             summary=payload.summary, items=payload.items, base_url=base_url,
-            minutes=payload.minutes, pin=payload.pin, purpose=payload.purpose,
+            minutes=payload.minutes, pin=payload.pin, purpose=payload.purpose, owner_id=owner_id,
         )
 
     @app.get('/api/admin/sessions/{identifier}')
-    async def admin_get(identifier: str, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_get(identifier: str, owner_id: str = Depends(write_owner)):
+        enforce_owner('session', identifier, owner_id)
         try:
             record = store.by_id(identifier)
         except KeyError as error:
@@ -739,14 +786,14 @@ def relay_app(store: RelayStore, admin_secret: str):
         }
 
     @app.post('/api/admin/sessions/{identifier}/ack')
-    async def admin_ack(identifier: str, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_ack(identifier: str, owner_id: str = Depends(write_owner)):
+        enforce_owner('session', identifier, owner_id)
         store.acknowledge_capture(identifier)
         return {'acknowledged': True}
 
     @app.post('/api/admin/sessions/{identifier}/reopen')
-    async def admin_reopen(identifier: str, payload: RelayReopenRequest, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_reopen(identifier: str, payload: RelayReopenRequest, owner_id: str = Depends(write_owner)):
+        enforce_owner('session', identifier, owner_id)
         try:
             record = store.reopen_capture(identifier)
             store.set_status(identifier, 'waiting', payload.items, payload.summary)
@@ -755,8 +802,8 @@ def relay_app(store: RelayStore, admin_secret: str):
         return {'id': record['id'], 'status': 'waiting'}
 
     @app.post('/api/admin/sessions/{identifier}/status')
-    async def admin_status(identifier: str, payload: RelayStatusRequest, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_status(identifier: str, payload: RelayStatusRequest, owner_id: str = Depends(write_owner)):
+        enforce_owner('session', identifier, owner_id)
         try:
             record = store.set_status(identifier, payload.status, payload.items, payload.summary)
         except KeyError as error:
@@ -764,17 +811,19 @@ def relay_app(store: RelayStore, admin_secret: str):
         return {'id': record['id'], 'status': record['status']}
 
     @app.post('/api/admin/sessions/{identifier}/revoke')
-    async def admin_revoke(identifier: str, x_mumu_share_secret: str = Header(default='')):
-        admin_authorized(x_mumu_share_secret)
+    async def admin_revoke(identifier: str, owner_id: str = Depends(write_owner)):
+        enforce_owner('session', identifier, owner_id)
         store.revoke(identifier)
         return {'revoked': True}
     return app
 
 
 class RelayClient:
-    def __init__(self, base_url, admin_secret):
+    def __init__(self, base_url, admin_secret='', *, user_token=''):
         self.base_url = base_url.rstrip('/')
-        self.headers = {'X-Mumu-Share-Secret': admin_secret}
+        self.headers = ({'Authorization': 'Bearer ' + user_token} if user_token
+                        else {'X-Mumu-Share-Secret': admin_secret})
+        self.uses_user_token = bool(user_token)
         self.client = None
 
     def http(self):
@@ -803,6 +852,10 @@ class RelayClient:
         payload = response.json()
         if not payload.get('ok'):
             raise AttendanceError('签到服务健康检查未通过')
+        if self.uses_user_token:
+            verified = await self.http().get(self.base_url + '/api/admin/groups', headers=self.headers, timeout=10)
+            if verified.status_code != 200:
+                raise AttendanceError(self._error(verified))
         return payload
 
     async def create_group(self, payload):
@@ -907,7 +960,9 @@ class RelayClient:
             raise AttendanceError(self._error(response))
 
     async def revoke(self, identifier):
-        await self.http().post(self.base_url + '/api/admin/sessions/' + identifier + '/revoke', headers=self.headers)
+        response = await self.http().post(self.base_url + '/api/admin/sessions/' + identifier + '/revoke', headers=self.headers)
+        if response.status_code >= 400:
+            raise AttendanceError(self._error(response))
 
     @staticmethod
     def _error(response):
@@ -919,12 +974,13 @@ class RelayClient:
 
 
 class RemoteShareGateway:
-    def __init__(self, service, base_url, admin_secret, mode='', official_admin_secret=''):
+    def __init__(self, service, base_url, admin_secret, mode=''):
         self.service = service
         self.base_url = ''
         self.admin_secret = ''
         self.mode = ''
-        self.official_admin_secret = ''
+        self.official_user = ''
+        self.official_token = ''
         self.client = None
         self.link_cipher = None
         self.tasks = {}
@@ -936,14 +992,11 @@ class RemoteShareGateway:
             base_url,
             admin_secret,
             mode=mode,
-            official_admin_secret=official_admin_secret,
         )
 
-    def configure_sync(self, base_url, admin_secret, mode='', official_admin_secret=None):
+    def configure_sync(self, base_url, admin_secret, mode=''):
         self.base_url = str(base_url or '').strip().rstrip('/')
         self.admin_secret = str(admin_secret or '').strip()
-        if official_admin_secret is not None:
-            self.official_admin_secret = str(official_admin_secret or '').strip()
         selected_mode = str(mode or '').strip().lower()
         if selected_mode not in {RELAY_MODE_OFFICIAL, RELAY_MODE_CUSTOM}:
             selected_mode = (
@@ -954,18 +1007,43 @@ class RemoteShareGateway:
         self.mode = selected_mode
         if self.mode == RELAY_MODE_OFFICIAL:
             self.base_url = OFFICIAL_RELAY_BASE_URL
-        self.client = RelayClient(self.base_url, self.admin_secret) if self.configured else None
-        self.link_cipher = _fernet('mumu-attendance-group:' + (self.admin_secret or 'unconfigured'))
+            self.admin_secret = ''
+        self.client = self.make_client(self.base_url, self.admin_secret, self.mode) if self.configured else None
+        self.scope = self.official_user if self.mode == RELAY_MODE_OFFICIAL else ''
+        self.link_key = self.admin_secret
+        if self.client and self.scope:
+            database = self.service.database_provider()
+            config = database.get_setting('attendance_link_key', {}) or {}
+            if not config.get('key'):
+                config = {'key': secrets.token_urlsafe(32)}
+                database.set_setting('attendance_link_key', config)
+            self.link_key = f"{config['key']}:{self.scope}"
+        self.link_cipher = _fernet('mumu-attendance-group:' + (self.link_key or 'unconfigured'))
+
+    def set_official_session(self, user, token):
+        if token and re.fullmatch(r'[a-f0-9]{32}', user):
+            self.official_user, self.official_token = user, token
+        else:
+            self.official_user, self.official_token = '', ''
+
+    def make_client(self, base_url, admin_secret, mode):
+        if mode == RELAY_MODE_OFFICIAL:
+            return RelayClient(OFFICIAL_RELAY_BASE_URL, user_token=self.official_token)
+        return RelayClient(base_url, admin_secret)
 
     @property
     def configured(self):
+        if self.mode == RELAY_MODE_OFFICIAL:
+            return bool(self.base_url.startswith('https://') and self.official_token)
         return bool(self.base_url.startswith('https://') and self.admin_secret)
 
     def require_configured(self):
         if not self.configured:
+            if self.mode == RELAY_MODE_OFFICIAL and self.base_url:
+                raise AttendanceError('请登录 Mumu 后使用官方中继')
             raise AttendanceError('请先在设置中配置签到服务域名和管理密钥')
 
-    async def configure(self, base_url, admin_secret, mode='', official_admin_secret=None):
+    async def configure(self, base_url, admin_secret, mode=''):
         tasks = [task for task in self.tasks.values() if not task.done()]
         for task in tasks: task.cancel()
         if tasks: await asyncio.gather(*tasks,return_exceptions=True)
@@ -975,7 +1053,6 @@ class RemoteShareGateway:
             base_url,
             admin_secret,
             mode=mode,
-            official_admin_secret=official_admin_secret,
         )
         self.status_cache = {}
         self.status_cached_at = 0
@@ -987,13 +1064,24 @@ class RemoteShareGateway:
             'mode':self.mode,
             'official':self.mode == RELAY_MODE_OFFICIAL,
             'admin_secret_configured':bool(self.admin_secret),
+            'official_available':bool(OFFICIAL_RELAY_BASE_URL),
+            'official_configured':bool(OFFICIAL_RELAY_BASE_URL and self.official_token),
             'configured':self.configured,
         }
+
+    def live_groups(self):
+        return [record for record in self.service.store.live_qr_groups()
+                if record.get('relay_owner', '') == self.scope]
+
+    def own_record(self, record):
+        if record.get('relay_owner', '') != self.scope:
+            raise KeyError('扫码链接不存在')
+        return record
 
     async def ensure_started(self):
         if not self.configured:
             return
-        for record in self.service.store.live_qr_groups():
+        for record in self.live_groups():
             try: account_ids = json.loads(record.get('account_ids_json') or '[]')
             except (TypeError, ValueError): account_ids = []
             key = ('group',record['remote_group_id'])
@@ -1027,6 +1115,7 @@ class RemoteShareGateway:
         encrypted = self.link_cipher.encrypt(remote['url'].encode()).decode()
         local = self.service.store.create_qr_group(
             name, account_ids, remote['id'], encrypted, requires_pin=remote['requires_pin'],
+            relay_owner=self.scope,
         )
         key = ('group',remote['id'])
         task = asyncio.create_task(self._monitor_group(local['id'],remote['id'],account_ids))
@@ -1049,7 +1138,7 @@ class RemoteShareGateway:
 
     def _member_id(self, account_id):
         digest = hmac.new(
-            self.admin_secret.encode(),
+            self.link_key.encode(),
             ('attendance-member:' + str(account_id)).encode(),
             hashlib.sha256,
         ).hexdigest()
@@ -1068,18 +1157,19 @@ class RemoteShareGateway:
     async def groups(self):
         if not self.configured:
             return []
-        return [self._public_group(record) for record in self.service.store.qr_groups()]
+        return [self._public_group(record) for record in self.service.store.qr_groups(self.scope)]
 
     async def revoke_group(self, identifier):
         self.require_configured()
-        record = self.service.store.qr_group(identifier)
+        record = self.own_record(self.service.store.qr_group(identifier))
         await self.client.revoke_group(record['remote_group_id'])
         self.service.store.revoke_qr_group(identifier)
         task = self.tasks.get(('group',record['remote_group_id']))
         if task and not task.done(): task.cancel()
 
     async def rename_group(self, identifier, name):
-        record = self.service.store.qr_group(identifier)
+        self.require_configured()
+        record = self.own_record(self.service.store.qr_group(identifier))
         await self.client.rename_group(record['remote_group_id'],name)
         self.service.store.rename_qr_group(identifier,name)
         return self._public_group(self.service.store.qr_group(identifier))
@@ -1101,7 +1191,7 @@ class RemoteShareGateway:
             if hasattr(self.service.store,'live_qr_groups'):
                 identifiers = list(dict.fromkeys(
                     record['remote_group_id']
-                    for record in self.service.store.live_qr_groups()
+                    for record in self.live_groups()
                     if record.get('remote_group_id')
                 ))
             if len(identifiers) <= 1:
@@ -1412,6 +1502,7 @@ class RemoteShareGateway:
         local_share = self.service.store.share(
             batch_id, minutes, purpose=purpose, pin=pin,
             remote_session_id=session['id'], mode=mode, account_ids=account_ids,
+            relay_owner=self.scope,
         )
         task = asyncio.create_task(self._monitor(session['id'], batch_id, mode, account_ids))
         self.tasks[(session['id'], batch_id)] = task
@@ -1421,12 +1512,16 @@ class RemoteShareGateway:
     async def revoke(self, identifier):
         record = self.service.store.share_record(identifier)
         if record.get('remote_session_id'):
+            self.require_configured()
+            self.own_record(record)
             await self.client.revoke(record['remote_session_id'])
         self.service.store.revoke(identifier)
 
     async def get(self, identifier):
         record = self.service.store.share_record(identifier)
         if record.get('remote_session_id'):
+            self.require_configured()
+            self.own_record(record)
             remote = await self.client.get(record['remote_session_id'])
             return {**record, **remote, 'id':identifier}
         return record

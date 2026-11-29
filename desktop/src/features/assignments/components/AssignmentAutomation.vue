@@ -333,6 +333,9 @@ onUnmounted(() => {
           <span><GraduationCap :size="13" />{{ courseLabel(group) }}</span>
           <span><Users :size="13" />{{ groupAccountNames(group).join('、') }}</span>
           <span><Save :size="13" />{{ group.auto_submit ? '自动提交' : '暂停待审' }}</span>
+          <span v-if="group.queued_count">{{ group.queued_count }} 个执行中或排队</span>
+          <span v-if="group.review_count">{{ group.review_count }} 个待介入</span>
+          <span v-if="group.failed_count">{{ group.failed_count }} 个执行未完成</span>
         </div>
         <p v-if="group.last_error" class="automation-group-error">{{ group.last_error }}</p>
         <footer class="automation-group-footer">

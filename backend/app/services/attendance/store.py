@@ -53,7 +53,10 @@ def normalize_scan_windows(windows=None):
 
 
 class AttendanceStore:
-    def __init__(self, database): self.database = database
+    def __init__(self, database, group_owner='', *, include_local=True):
+        self.database = database
+        self.group_owner = group_owner
+        self.local_group_owner = '' if include_local else group_owner
 
     def initialize(self):
         with self.database.connect() as db:
@@ -89,6 +92,7 @@ class AttendanceStore:
                   updated_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS attendance_auto_groups(
                   id TEXT PRIMARY KEY, name TEXT NOT NULL, account_ids_json TEXT NOT NULL,
+                  owner_scope TEXT NOT NULL DEFAULT '',
                   kinds_json TEXT NOT NULL, course_filter TEXT NOT NULL DEFAULT '',
                   windows_json TEXT NOT NULL DEFAULT '[]',
                   interval_seconds INTEGER NOT NULL DEFAULT 30,
@@ -154,6 +158,8 @@ class AttendanceStore:
                 db.execute("ALTER TABLE attendance_auto_groups ADD COLUMN course_filter TEXT NOT NULL DEFAULT ''")
             if 'windows_json' not in auto_group_columns:
                 db.execute("ALTER TABLE attendance_auto_groups ADD COLUMN windows_json TEXT NOT NULL DEFAULT '[]'")
+            if 'owner_scope' not in auto_group_columns:
+                db.execute("ALTER TABLE attendance_auto_groups ADD COLUMN owner_scope TEXT NOT NULL DEFAULT ''")
             db.execute('DELETE FROM attendance_request_budget WHERE hour_key<>?', (self.budget_hour(),))
             share_columns = {row['name'] for row in db.execute('PRAGMA table_info(attendance_shares)')}
             for name, definition in {
@@ -163,9 +169,13 @@ class AttendanceStore:
                 'remote_session_id': 'TEXT',
                 'mode': "TEXT NOT NULL DEFAULT 'activity'",
                 'account_ids_json': 'TEXT',
+                'relay_owner': "TEXT NOT NULL DEFAULT ''",
             }.items():
                 if name not in share_columns:
                     db.execute(f'ALTER TABLE attendance_shares ADD COLUMN {name} {definition}')
+            group_columns = {row['name'] for row in db.execute('PRAGMA table_info(attendance_qr_groups)')}
+            if 'relay_owner' not in group_columns:
+                db.execute("ALTER TABLE attendance_qr_groups ADD COLUMN relay_owner TEXT NOT NULL DEFAULT ''")
 
     def recover(self):
         with self.database.connect() as db:
@@ -365,7 +375,7 @@ class AttendanceStore:
             row = db.execute("SELECT status FROM attendance_items WHERE activity_id=? AND id!=? AND status IN ('succeeded','already_signed','unknown','submitting') ORDER BY CASE WHEN status IN ('unknown','submitting') THEN 0 ELSE 1 END,updated_at DESC LIMIT 1",(activity_id,item_id)).fetchone()
         return row['status'] if row else None
 
-    def share(self, batch_id, minutes, *, purpose='input', pin='', remote_session_id='', mode='activity', account_ids=None):
+    def share(self, batch_id, minutes, *, purpose='input', pin='', remote_session_id='', mode='activity', account_ids=None, relay_owner=''):
         batch = self.batch(batch_id)
         account_ids = list(dict.fromkeys(account_ids or []))
         if mode not in {'activity', 'open'}:
@@ -382,10 +392,10 @@ class AttendanceStore:
         pin_hash = hashlib.sha256(pin.encode()).hexdigest() if pin else None
         with self.database.connect() as db:
             db.execute('''INSERT INTO attendance_shares(
-                id,batch_id,token_hash,expires_at,revoked,purpose,pin_hash,captured_at,remote_session_id,mode,account_ids_json
-              ) VALUES(?,?,?,?,0,?,?,NULL,?,?,?)''',
+                id,batch_id,token_hash,expires_at,revoked,purpose,pin_hash,captured_at,remote_session_id,mode,account_ids_json,relay_owner
+              ) VALUES(?,?,?,?,0,?,?,NULL,?,?,?,?)''',
               (identifier,batch_id,hashlib.sha256(token.encode()).hexdigest(),expires,purpose,pin_hash,
-               remote_session_id or None,mode,json.dumps(account_ids) if mode == 'open' else None))
+               remote_session_id or None,mode,json.dumps(account_ids) if mode == 'open' else None,relay_owner))
         return {'id':identifier,'token':token,'expires_at':expires,'requires_pin':bool(pin),'purpose':purpose,
                 'mode':mode,'batch_id':batch_id,'account_ids':account_ids}
 
@@ -446,7 +456,7 @@ class AttendanceStore:
             result.append(item)
         return result
 
-    def create_qr_group(self, name, account_ids, remote_group_id, link_ciphertext, requires_pin=False):
+    def create_qr_group(self, name, account_ids, remote_group_id, link_ciphertext, requires_pin=False, relay_owner=''):
         unique = list(dict.fromkeys(str(account_id) for account_id in account_ids if account_id))
         if not unique or len(unique) > 100:
             raise AttendanceError('扫码链接需要选择 1 至 100 个签到账号')
@@ -460,10 +470,10 @@ class AttendanceStore:
             now = time.time()
             db.execute('''INSERT INTO attendance_qr_groups(
                 id,name,remote_group_id,account_ids_json,link_ciphertext,requires_pin,created_at,
-                revoked,last_remote_run_id,last_batch_id,last_status,last_scan_at,updated_at)
-              VALUES(?,?,?,?,?,?,?,0,NULL,NULL,'waiting',NULL,?)''',
+                revoked,last_remote_run_id,last_batch_id,last_status,last_scan_at,updated_at,relay_owner)
+              VALUES(?,?,?,?,?,?,?,0,NULL,NULL,'waiting',NULL,?,?)''',
               (identifier, str(name or '').strip()[:80], remote_group_id, json.dumps(unique),
-               link_ciphertext, int(bool(requires_pin)), now, now))
+               link_ciphertext, int(bool(requires_pin)), now, now, relay_owner))
         return self.qr_group(identifier)
 
     def qr_group(self, identifier):
@@ -486,10 +496,11 @@ class AttendanceStore:
         item['participants'] = participants
         return item
 
-    def qr_groups(self):
+    def qr_groups(self, relay_owner=''):
         with self.database.connect() as db:
             identifiers = [row['id'] for row in db.execute(
-                'SELECT id FROM attendance_qr_groups ORDER BY revoked,created_at DESC LIMIT 100'
+                'SELECT id FROM attendance_qr_groups WHERE relay_owner=? ORDER BY revoked,created_at DESC LIMIT 100',
+                (relay_owner,),
             )]
         return [self.qr_group(identifier) for identifier in identifiers]
 
@@ -585,10 +596,14 @@ class AttendanceStore:
 
     def auto_group(self, identifier):
         with self.database.connect() as db:
-            row = db.execute('SELECT * FROM attendance_auto_groups WHERE id=?', (identifier,)).fetchone()
+            row = db.execute(
+                'SELECT * FROM attendance_auto_groups WHERE id=? AND owner_scope IN (?,?)',
+                (identifier, self.local_group_owner, self.group_owner),
+            ).fetchone()
             if not row:
                 raise KeyError('自动签到分组不存在')
             item = dict(row)
+            item.pop('owner_scope')
             try: item['account_ids'] = json.loads(item.pop('account_ids_json') or '[]')
             except (TypeError, ValueError): item['account_ids'] = []
             try: item['kinds'] = json.loads(item.pop('kinds_json') or '[]')
@@ -635,7 +650,9 @@ class AttendanceStore:
     def auto_groups(self):
         with self.database.connect() as db:
             identifiers = [row['id'] for row in db.execute(
-                'SELECT id FROM attendance_auto_groups ORDER BY enabled DESC,created_at DESC LIMIT 100'
+                'SELECT id FROM attendance_auto_groups WHERE owner_scope IN (?,?) '
+                'ORDER BY enabled DESC,created_at DESC LIMIT 100',
+                (self.local_group_owner, self.group_owner),
             )]
         return [self.auto_group(identifier) for identifier in identifiers]
 
@@ -845,12 +862,12 @@ class AttendanceStore:
             identifier = uuid.uuid4().hex; now = time.time()
             db.execute('''INSERT INTO attendance_auto_groups(
                 id,name,account_ids_json,kinds_json,course_filter,windows_json,interval_seconds,enabled,location_json,
-                last_scan_at,last_error,last_batch_id,created_at,updated_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?, '',NULL,?,?)''',
+                last_scan_at,last_error,last_batch_id,created_at,updated_at,owner_scope)
+              VALUES(?,?,?,?,?,?,?,?,?,?, '',NULL,?,?,?)''',
               (identifier,str(name or '').strip()[:80],json.dumps(unique),json.dumps(kinds),
                json.dumps(filters,ensure_ascii=False),json.dumps(windows,ensure_ascii=False),
                max(30,min(3600,int(interval_seconds or 30))),int(bool(enabled)),
-               json.dumps(location,ensure_ascii=False) if location else None,None,now,now))
+               json.dumps(location,ensure_ascii=False) if location else None,None,now,now,self.group_owner))
         return self.auto_group(identifier)
 
     def save_auto_group(self, identifier, *, name=None, account_ids=None, kinds=None,
@@ -890,7 +907,10 @@ class AttendanceStore:
 
     def delete_auto_group(self, identifier):
         with self.database.connect() as db:
-            changed = db.execute('DELETE FROM attendance_auto_groups WHERE id=?', (identifier,)).rowcount
+            changed = db.execute(
+                'DELETE FROM attendance_auto_groups WHERE id=? AND owner_scope IN (?,?)',
+                (identifier, self.local_group_owner, self.group_owner),
+            ).rowcount
         if changed != 1:
             raise KeyError('自动签到分组不存在')
 

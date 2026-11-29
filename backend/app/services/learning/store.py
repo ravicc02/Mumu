@@ -34,6 +34,11 @@ class LearningStore:
                   active INTEGER NOT NULL DEFAULT 1,
                   UNIQUE(account_id,platform,upstream_id,class_id)
                 );
+                CREATE TABLE IF NOT EXISTS learning_collection_fallbacks (
+                  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                  requested_year INTEGER NOT NULL,
+                  PRIMARY KEY(account_id, requested_year)
+                );
                 CREATE TABLE IF NOT EXISTS learning_runs (
                   id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES learning_courses(id) ON DELETE CASCADE,
                   account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, status TEXT NOT NULL,
@@ -73,7 +78,8 @@ class LearningStore:
             if "not_before" not in columns:
                 connection.execute("ALTER TABLE learning_runs ADD COLUMN not_before TEXT")
 
-    def upsert_courses(self, account_id: str, courses: list[dict], year: int, *, replace=True):
+    def upsert_courses(self, account_id: str, courses: list[dict], year: int, *, replace=True,
+                       fallback=False, unavailable=()):
         identifiers = []
         platform = self.database.get_account(account_id)["platform"]
         with self.database.connect() as connection:
@@ -85,16 +91,34 @@ class LearningStore:
                     (id,account_id,platform,upstream_id,class_id,name,academic_year,semester,url,updated_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,academic_year=excluded.academic_year,semester=excluded.semester,url=excluded.url,active=1,updated_at=excluded.updated_at""",
-                    (identifier, account_id, platform, item["courseId"], item["classId"], item["courseName"], year,
+                     (identifier, account_id, platform, item["courseId"], item["classId"], item["courseName"], item.get("academicYear", year),
                      item.get("semester"), item["url"], utc_now()))
-            if identifiers and replace:
-                marks = ','.join('?' for _ in identifiers)
-                connection.execute(f"UPDATE learning_courses SET active=0 WHERE account_id=? AND academic_year=? AND id NOT IN ({marks})", (account_id, year, *identifiers))
+            if replace:
+                connection.executemany("""UPDATE learning_courses SET active=0
+                    WHERE account_id=? AND upstream_id=? AND class_id=?""",
+                    [(account_id, course_id, class_id) for course_id, class_id in unavailable])
+            if replace and (identifiers or unavailable):
+                scope = " AND academic_year=?" if year and not fallback else ""
+                scope_args = (year,) if scope else ()
+                omitted = " AND id NOT IN (" + ','.join('?' for _ in identifiers) + ")" if identifiers else ""
+                connection.execute(f"UPDATE learning_courses SET active=0 WHERE account_id=?{scope}{omitted}",
+                                   (account_id, *scope_args, *identifiers))
+                if fallback:
+                    connection.execute("INSERT OR IGNORE INTO learning_collection_fallbacks VALUES (?,?)", (account_id, year))
+                elif year:
+                    connection.execute("DELETE FROM learning_collection_fallbacks WHERE account_id=? AND requested_year=?", (account_id, year))
         return self.courses(account_id, year)
 
     def courses(self, account_id: str, year: int):
         with self.database.connect() as connection:
-            rows = connection.execute("SELECT * FROM learning_courses WHERE account_id=? AND academic_year=? AND active=1 ORDER BY name", (account_id, year)).fetchall()
+            base_query = "SELECT * FROM learning_courses WHERE account_id=? AND active=1"
+            if year:
+                rows = connection.execute(base_query + " AND academic_year=? ORDER BY name", (account_id, year)).fetchall()
+                if rows or not connection.execute(
+                    "SELECT 1 FROM learning_collection_fallbacks WHERE account_id=? AND requested_year=?", (account_id, year)
+                ).fetchone():
+                    return [self._course(dict(row)) for row in rows]
+            rows = connection.execute(base_query + " ORDER BY name", (account_id,)).fetchall()
         return [self._course(dict(row)) for row in rows]
 
     def course(self, identifier: str):
@@ -117,6 +141,9 @@ class LearningStore:
         identifier = uuid.uuid4().hex
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            available = connection.execute("SELECT active FROM learning_courses WHERE id=?", (course_id,)).fetchone()
+            if not available or not available['active']:
+                raise RuntimeError("该课程已不在可用列表中，请重新采集")
             active = connection.execute("SELECT id FROM learning_runs WHERE course_id=? AND status IN ('queued','running','paused','awaiting_user','stopping')", (course_id,)).fetchone()
             if active: raise RuntimeError("该课程已有执行任务")
             previous = connection.execute("SELECT id,attempt FROM learning_runs WHERE course_id=? ORDER BY attempt DESC LIMIT 1", (course_id,)).fetchone()

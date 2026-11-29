@@ -9,6 +9,7 @@ import unittest
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
@@ -570,19 +571,33 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         self.db.delete_account(self.account["id"])
         self.assertEqual(self.service.store.runs(self.account["id"]), [])
 
-    async def test_learning_ownership_blocks_same_account_login_collect_and_preview_only(self):
+    async def test_learning_ownership_blocks_login_but_allows_collection_and_preview(self):
         from app import main
         self.service.store.create_run(self.course["id"])
+        account_id = self.account["id"]
         other = self.db.create_account("other", "chaoxing", self.settings)
-        with patch.object(main, "database", self.db), patch.object(main.preview_manager, "screenshot", AsyncMock(return_value={"image": "test"})) as screenshot:
+        collect = AsyncMock(return_value={
+            "assignments": [], "total_courses": 0, "processed_courses": 0,
+            "failed_courses": 0, "errors": [],
+        })
+        with (
+            patch.object(main, "database", self.db),
+            patch.object(main, "effective_settings", return_value=self.settings),
+            patch.object(main.platform_registry, "get", return_value=SimpleNamespace(collect_assignments=collect)),
+            patch.object(main.preview_manager, "screenshot", AsyncMock(return_value={"image": "test"})) as screenshot,
+        ):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-                for method, path in [("POST", "login"), ("POST", "collect")]:
-                    response = await client.request(method, f"/api/accounts/{self.account['id']}/{path}")
-                    self.assertEqual(response.status_code, 409, response.text)
-                    self.assertIn("网课", response.json()["detail"])
+                login = await client.post(f"/api/accounts/{account_id}/login")
+                self.assertEqual(login.status_code, 409, login.text)
+                self.assertIn("网课", login.json()["detail"])
+                collection = await client.post(f"/api/accounts/{account_id}/collect")
+                self.assertEqual(collection.status_code, 200, collection.text)
+                self.assertEqual(collection.json()["status"], "success")
+                collect.assert_awaited_once()
+                self.assertIsNotNone(self.service.active(account_id))
                 response = await client.get(f"/api/accounts/{other['id']}/preview")
                 self.assertEqual(response.status_code, 200, response.text)
-                same = await client.get(f"/api/accounts/{self.account['id']}/preview")
+                same = await client.get(f"/api/accounts/{account_id}/preview")
                 self.assertEqual(same.status_code, 200, same.text)
                 self.assertEqual(screenshot.await_count, 2)
 

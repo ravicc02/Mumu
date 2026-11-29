@@ -33,6 +33,7 @@ async function upload(path, file) {
 }
 
 export const api = {
+  hostedSync: () => request('/api/hosted/sync', { method: 'POST' }),
   attendanceBatches: () => request('/api/attendance/batches'),
   attendanceBatch: id => request('/api/attendance/batches/' + encodeURIComponent(id)),
   createAttendanceBatch: ids => request('/api/attendance/batches', {method:'POST',body:JSON.stringify({activity_ids:ids})}),
@@ -53,7 +54,7 @@ export const api = {
   createAttendanceAutoGroup: options => request('/api/attendance/auto-groups', {method:'POST',body:JSON.stringify(options)}),
   scanAttendanceAutoGroup: id => request('/api/attendance/auto-groups/' + encodeURIComponent(id) + '/scan', {method:'POST'}),
   updateAttendanceAutoGroup: (id, options) => request('/api/attendance/auto-groups/' + encodeURIComponent(id), {method:'PATCH',body:JSON.stringify(options)}),
-  deleteAttendanceAutoGroup: id => request('/api/attendance/auto-groups/' + encodeURIComponent(id), {method:'DELETE'}),
+  deleteAttendanceAutoGroup: (id, revision) => request('/api/attendance/auto-groups/' + encodeURIComponent(id) + (revision ? '?revision=' + encodeURIComponent(revision) : ''), {method:'DELETE'}),
   attendanceRelay: () => request('/api/attendance/relay'),
   testAttendanceRelay: options => request('/api/attendance/relay/test', {method:'POST',body:JSON.stringify(options)}),
   saveAttendanceRelay: options => request('/api/attendance/relay', {method:'PUT',body:JSON.stringify(options)}),

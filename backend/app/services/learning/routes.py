@@ -21,7 +21,7 @@ class AddLearningCourse(BaseModel):
     name: str = Field(min_length=1,max_length=200)
 
 
-def learning_router(service, guard_idle, guard_start, collection_lock):
+def learning_router(service, guard_collection, guard_start, collection_lock):
     router = APIRouter(prefix="/api/learning", tags=["learning"])
 
     def learning_account(account_id):
@@ -52,15 +52,14 @@ def learning_router(service, guard_idle, guard_start, collection_lock):
     @router.post("/accounts/{account_id}/collect")
     async def collect(account_id: str, academic_year: int = 2026):
         learning_account(account_id)
-        guard_idle(account_id)
+        guard_collection(account_id)
         if academic_year != 0 and not 2000 <= academic_year <= 2100: raise HTTPException(422, "开课年份无效")
         try:
             account = service._database().get_account(account_id)
             if not platform_spec(account["platform"])["learning"]: raise RuntimeError("该平台请在作业页面处理课堂实验。")
             if account["status"] != "ready": raise RuntimeError("账号尚未授权，请先刷新 Cookie")
             async with collection_lock(account_id):
-                result = await service.collect(account_id, academic_year)
-            return {"courses": result, "count": len(result)}
+                return await service.collect(account_id, academic_year)
         except KeyError as error: raise HTTPException(404, str(error)) from error
         except RuntimeError as error: raise HTTPException(409, str(error)) from error
 
@@ -75,7 +74,7 @@ def learning_router(service, guard_idle, guard_start, collection_lock):
             account = learning_account(payload.account_id)
             platform_url(account["platform"], payload.url)
             if platform_spec(account["platform"])["academic_year_filter"]:
-                raise ValueError("学习通课程请通过按开课年份采集添加")
+                raise ValueError("学习通课程请通过采集添加")
             if not payload.name.strip(): raise ValueError("课程名称不能为空")
             identity = hashlib.sha256(payload.url.encode()).hexdigest()[:24]
             courses = service.store.upsert_courses(account["id"], [{"courseId":identity,"classId":"","courseName":payload.name.strip(),"url":payload.url}],0,replace=False)

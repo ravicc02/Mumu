@@ -13,7 +13,9 @@ import { learningScreenshotSections } from "../lib/result.js";
 
 const props = defineProps({ accounts: { type: Array, default: () => [] }, accountId: { type: String, default: "" }, initialCourseId: { type: String, default: "" } });
 const emit = defineEmits(["update:accountId", "refresh", "result", "platforms"]);
-const year = ref(2026);
+const currentYear = new Date().getFullYear();
+const years = Array.from({ length: 101 }, (_, index) => 2100 - index);
+const year = ref(currentYear);
 const addCourseOpen = ref(false), addingCourse = ref(false), courseForm = ref({name:"",url:""}), addError = ref("");
 const query = ref("");
 const courses = ref([]);
@@ -85,7 +87,9 @@ async function collect() {
   try {
     const result = await api.collectLearningCourses(accountId, academicYear);
     if (props.accountId === accountId && scopeYear.value === academicYear) {
-      message.value = `${accountName}：已采集 ${result.count} 门课程`;
+      message.value = result.fallback
+        ? `${academicYear} 年无匹配课程，已采集全部 ${result.count} 门可用课程`
+        : `${accountName}：已采集 ${result.count} 门课程`;
       await loadCourses();
     }
   } catch (failure) { if (props.accountId === accountId && scopeYear.value === academicYear) error.value = failure.message; }
@@ -170,7 +174,10 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
       <div class="learning-filters">
         <LearningAccountPicker :accounts="learningAccounts" :model-value="accountId" @update:model-value="emit('update:accountId', $event)" />
         <div class="learning-filter-actions">
-          <input v-if="yearFilter" v-model.number="year" type="number" min="2000" max="2100" aria-label="网课开课年份">
+          <select v-if="yearFilter" v-model="year" aria-label="网课采集范围">
+            <option :value="0">全部可用课程</option>
+            <option v-for="option in years" :key="option" :value="option">{{ option }} 年开课</option>
+          </select>
           <button class="button dark" type="button" :disabled="!account || account.status !== 'ready' || collecting[accountId]" @click="collect"><LoaderCircle v-if="collecting[accountId]" class="spinning" :size="14" /><RefreshCw v-else :size="14" />{{ collecting[accountId] ? '采集中' : '采集课程' }}</button>
         </div>
       </div>
@@ -179,7 +186,7 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
       <div v-if="message" class="learning-message" role="status">{{ message }}</div>
       <div class="learning-course-list">
         <article v-for="item in filtered" :key="item.id" :class="{ selected: selectedCourse === item.id }">
-          <button class="learning-course-select" type="button" @click="selectCourse(item)"><PlatformLogo :platform="item.platform" :size="29" /><span><strong>{{ item.name }}</strong><small>{{ item.semester }}<template v-if="duplicateName(item)"> · 班级 {{ item.class_id }}</template><template v-if="latest(item.id)"> · {{ statusLabel(latest(item.id).status) }}</template></small></span></button>
+          <button class="learning-course-select" type="button" @click="selectCourse(item)"><PlatformLogo :platform="item.platform" :size="29" /><span><strong>{{ item.name }}</strong><small>{{ item.semester || (yearFilter && !item.academic_year ? '开课年份未知' : '') }}<template v-if="duplicateName(item)"> · 班级 {{ item.class_id }}</template><template v-if="latest(item.id)"> · {{ statusLabel(latest(item.id).status) }}</template></small></span></button>
           <button class="icon-button" type="button" :title="latest(item.id) && active.has(latest(item.id).status) ? '查看任务' : '执行课程'" :aria-label="`执行 ${item.name}（班级 ${item.class_id}）`" :disabled="pending[item.id]" @click="execute(item)"><Play :size="15" /></button>
         </article>
         <div v-if="!filtered.length" class="empty-state"><BookOpen :size="26" /><h3>{{ !learningAccounts.length ? '暂无支持网课的账号' : collecting[accountId] ? '正在采集课程' : '暂无课程' }}</h3><button v-if="!learningAccounts.length" class="button light" type="button" @click="emit('platforms')">管理平台账号</button></div>
@@ -225,8 +232,7 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
 .learning-title h2 { font-size: var(--ds-text-xl); }
 .learning-filters { display: grid; gap: 8px; }
 .learning-filter-actions { display: flex; align-items: center; gap: 8px; }
-.learning-filter-actions input { width: 75px; }
-.learning-filter-actions input { height: 36px; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius-control); padding: 0 10px; font-size: var(--text-sm); }
+.learning-filter-actions select { min-width: 0; height: 36px; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius-control); padding: 0 10px; font-size: var(--text-sm); color: inherit; }
 .learning-filters .button { font-size: var(--text-sm); min-height: 36px; padding: 8px 12px; }
 .learning-search { display: flex; align-items: center; gap: 8px; min-height: 38px; border: 1px solid var(--line); border-radius: var(--radius-control); padding: 8px 10px; color: var(--muted); }
 .learning-search input { min-width: 0; flex: 1; border: 0; background: transparent; font-size: var(--text-sm); outline: none; }

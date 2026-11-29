@@ -7,4 +7,4 @@
 3. 在单元文件里补上 `Environment=MUMU_SITE_ORIGIN=https://你的域名`（用于 canonical、sitemap 与分享图地址），安装 [mumu-site.service](mumu-site.service)，`systemctl enable --now mumu-site`。
 4. 参照 [nginx-site.conf.example](nginx-site.conf.example) 配置 nginx：把 `example.com` 换成自己的域名并申请证书。
 
-`MUMU_SITE_TRUST_PROXY=1` 让服务按 nginx 设置的 `X-Real-IP` 做登录限流，只能在服务只监听回环地址、前面有 nginx 时启用。应用端要连接这个服务，在桌面的 `product.json` 填写 `website`。详见[官网与应用登录](../../docs/implemented/website-and-login.md)。
+`MUMU_SITE_TRUST_PROXY=1` 让服务按 nginx 设置的 `X-Real-IP` 做登录限流，只能在服务只监听回环地址、前面有 nginx 时启用。开发时可用 `MUMU_AUTH_ORIGIN=http://127.0.0.1:8890` 连接本机服务。官方版在维护者环境的 `desktop/product.local.json` 设置公开 `website` 地址，使用 `desktop/product.local.json.example` 作为结构参考。

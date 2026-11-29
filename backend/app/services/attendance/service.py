@@ -227,6 +227,7 @@ class AttendanceService:
         )
         self.slots = asyncio.Semaphore(self.sign_concurrency_limit)
         self.schema_paths = set()
+        self.auto_group_owner = ''
         self.auto_task = None
         self.auto_accounts_running = set()
         self.auto_groups_running = set()
@@ -246,7 +247,7 @@ class AttendanceService:
 
     @property
     def store(self):
-        database = self.database_provider(); store = AttendanceStore(database)
+        database = self.database_provider(); store = AttendanceStore(database, self.auto_group_owner)
         if str(database.path) not in self.schema_paths:
             store.initialize(); self.schema_paths.add(str(database.path))
         return store
@@ -987,6 +988,9 @@ class AttendanceService:
                         }
                     else:
                         if share: self.store.resolve_share(share)
+                        reserve = getattr(self, 'hosted_execution_reserve', None)
+                        if reserve:
+                            await reserve(item)
                         self.store.update_item(item['id'],'submitting','正在提交，等待平台回执')
                         logger.info('Attendance submission dispatched',extra={'diagnostic_code':'attendance.submitting','diagnostic_data':{'batch_id':batch_id,'item_id':item['id'],'kind':prepared.get('kind',item['kind']),'automatic_retries':0}})
                         result = await client.submit(prepared)

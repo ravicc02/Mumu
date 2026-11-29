@@ -50,6 +50,8 @@ from ..assignments.quiz_adapter import (
     extract_questions,
     fill_answers,
     generate_answers,
+    positional_choices_valid,
+    positional_fill_verified,
 )
 
 
@@ -1235,6 +1237,13 @@ async def _run_structured_chaoxing_quiz(
             "模型返回了重复或未知的作答单元，答案与页面题号无法一一对应。",
             "重新执行任务；若持续出现，降低并发并提高模型思考强度。",
         )
+    for unit in extracted.get("units") or []:
+        if unit["kind"] in {"sort", "match"} and not positional_choices_valid(unit, answer_by_id[str(unit["unit_id"])]):
+            raise AgentOperationError(
+                "模型生成答案",
+                f"第 {unit['question_no']} 题的答案不符合下拉选项或题目要求。",
+                "重新执行任务，或进入实时浏览器人工处理。",
+            )
 
     database.update_job(
         job["id"],
@@ -1295,6 +1304,9 @@ async def _run_structured_chaoxing_quiz(
                         invalid_ids.append(unit_id)
                 except (KeyError, TypeError, ValueError):
                     invalid_ids.append(unit_id)
+        elif unit["kind"] in {"sort", "match"}:
+            if not positional_fill_verified(unit, answer_by_id[unit_id], result):
+                invalid_ids.append(unit_id)
         else:
             field_values = result.get("field_values") or []
             if (
@@ -1629,6 +1641,7 @@ async def run_job(
     last_known_url = ""
     last_action_summary = ""
     live_artifact_id = ""
+    submission_may_have_started = False
     diagnostics = database.diagnostics.trace("assignment", job_id)
     diagnostics.configure(job, account, settings)
     log_context = diagnostic_context.set(diagnostics)
@@ -1760,10 +1773,10 @@ async def run_job(
         return result
 
     def failure_submission_status():
-        if account["platform"] == "educoder":
-            current = database.get_job(job_id)["submission_status"]
-            return "submission_unknown" if current in {"submission_unknown","submitted_unverified"} else "not_submitted"
-        return "submission_unknown" if job["auto_submit"] else "not_submitted"
+        current = database.get_job(job_id)["submission_status"]
+        if current in {"submission_unknown", "submitted_unverified"} or submission_may_have_started:
+            return "submission_unknown"
+        return "not_submitted"
 
     async def capture_final_evidence() -> str:
         manifest = []
@@ -2248,6 +2261,7 @@ async def run_job(
             register_should_stop_callback=should_stop,
         )
         await emit("agent_ready", "Agent 已初始化，正在读取页面")
+        submission_may_have_started = bool(job["auto_submit"])
         history = await control.run(lambda: asyncio.wait_for(
             agent.run(
                 max_steps=settings.agent_max_steps,
@@ -2429,11 +2443,7 @@ async def run_job(
                 job_id,
                 cancelled_status,
                 phase=cancelled_status,
-                submission_status=(
-                    "submission_unknown"
-                    if job["auto_submit"]
-                    else "not_submitted"
-                ),
+                submission_status=failure_submission_status(),
                 error=forced_summary,
                 finished_at=utc_now(),
             )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import tempfile
 import unittest
@@ -23,6 +24,8 @@ from app.services.assignments.quiz_adapter import (
     submit_answers,
 )
 from app.services.learning.service import LearningService
+from app.services.assignments.readiness import assess_questions
+from app.services.learning.quiz import LearningQuizError, _answer_map, _verify_filled
 from app.services.runtime.browser import chrome_executable
 
 
@@ -254,6 +257,84 @@ class LearningQuizServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LearningQuizAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_positional_dropdowns_require_valid_choices_and_platform_serialization(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, executable_path=str(chrome_executable()))
+            try:
+                page = await browser.new_page()
+                widget = (
+                    '<span class="matchSelect"><select class="dept_select" hidden>{placeholder}'
+                    '<option value="A">A</option><option value="B">B</option>'
+                    '<option value="C" disabled>C</option></select>'
+                    '<span class="chosen-single"><span>-</span></span><ul class="chosen-results"></ul></span>'
+                )
+                sort_rows = ''.join(f'<li>{label}{widget.format(placeholder="<option value=- selected>-</option>")}</li>' for label in ('第一项', '第二项'))
+                match_rows = ''.join(f'<li class="lineOption" index="{index}">{widget.format(placeholder="<option value=\"\" disabled selected></option>")}</li>' for index in (2, 1))
+                await page.set_content(f'''
+                    <div id="question1" class="questionLi"><h3>1 【排序题】 请排列步骤</h3>
+                    <ol class="sortQuesSelect">{sort_rows}</ol>
+                    <input id="answer1" type="hidden"><input name="answertype1" value="13" type="hidden"></div>
+                    <div id="question2" class="questionLi"><h3>请连接词义</h3>
+                    <div class="matching"><ul class="thirdUlList">{match_rows}</ul></div>
+                    <input id="answer2" type="hidden"><input name="answertype2" value="11" type="hidden"></div>
+                    <script>
+                      document.querySelectorAll('.matchSelect').forEach(wrapper => {{
+                        const [select, trigger, results] = wrapper.children;
+                        trigger.addEventListener('mousedown', () => {{
+                          results.replaceChildren();
+                          if (!wrapper.classList.toggle('chosen-with-drop')) return;
+                          for (const option of select.options) {{
+                            if (!/^[A-Z]$/.test(option.value) || option.disabled) continue;
+                            const item = document.createElement('li');
+                            item.className = 'active-result';
+                            item.textContent = option.textContent;
+                            item.addEventListener('mouseup', () => {{
+                              select.value = option.value;
+                              trigger.firstElementChild.textContent = option.textContent;
+                              wrapper.classList.remove('chosen-with-drop');
+                              results.replaceChildren();
+                            }});
+                            results.append(item);
+                          }}
+                        }});
+                      }});
+                      function setSortQuesAnswer() {{
+                        document.getElementById('answer1').value = [...document.querySelectorAll('.sortQuesSelect select')].map(select => select.value).join('');
+                      }}
+                      function setConnLineAnswer() {{
+                        document.getElementById('answer2').value = JSON.stringify([...document.querySelectorAll('.lineOption select')]
+                          .map(select => ({{ name: select.closest('.lineOption').getAttribute('index'), content: select.value }}))
+                          .sort((a, b) => Number(a.name) - Number(b.name)));
+                      }}
+                    </script>
+                ''')
+                extracted = await extract_questions(page)
+                self.assertEqual([unit['kind'] for unit in extracted['units']], ['sort', 'match'])
+                self.assertEqual([unit['type'] for unit in extracted['units']], ['排序题', '连线题'])
+                self.assertEqual(assess_questions(extracted)['execution_state'], 'direct_fill')
+                self.assertEqual(extracted['units'][0]['groups'][0]['options'], ['A', 'B'])
+
+                for keys in (['A'], ['A', 'A'], ['A', 'C']):
+                    invalid = QuizAnswerSheet(answers=[QuizAnswer(unit_id='q1', values=keys), QuizAnswer(unit_id='q2', values=['B', 'A'])])
+                    with self.assertRaises(LearningQuizError):
+                        _answer_map(extracted, invalid)
+                    result = await fill_answers(page, QuizAnswerSheet(answers=invalid.answers[:1]))
+                    self.assertFalse(result[0]['controls_verified'])
+                    self.assertEqual(await page.locator('.sortQuesSelect select').evaluate_all('(items) => items.map(item => item.value)'), ['-', '-'])
+
+                sheet = QuizAnswerSheet(answers=[QuizAnswer(unit_id='q1', values=['B', 'A']), QuizAnswer(unit_id='q2', values=['B', 'A'])])
+                answers = _answer_map(extracted, sheet)
+                filled = await fill_answers(page, sheet)
+                self.assertEqual(_verify_filled(extracted, filled, answers), [])
+                self.assertEqual(await page.locator('#answer1').input_value(), 'BA')
+                self.assertEqual(json.loads(await page.locator('#answer2').input_value()), [{'name': '1', 'content': 'B'}, {'name': '2', 'content': 'A'}])
+                filled[1]['hidden_value'] = '[{"name":"2","content":"B"},{"name":"1","content":"A"}]'
+                self.assertEqual(_verify_filled(extracted, filled, answers), ['q2'])
+                await page.evaluate('window.setConnLineAnswer = undefined')
+                self.assertEqual(assess_questions(await extract_questions(page))['execution_state'], 'manual_required')
+            finally:
+                await browser.close()
+
     async def test_plain_text_model_response_uses_strict_json_fallback(self):
         class PlainTextLLM:
             def __init__(self):

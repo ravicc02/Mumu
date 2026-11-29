@@ -64,7 +64,7 @@ const busy = ref('');
 
 const linkOpen = ref(false), linkEditingId = ref(''), linkName = ref(''), linkPin = ref(''), linkAccountIds = ref([]);
 const linkBusy = ref(false), linkError = ref(''), linkResultUrl = ref(''), linkResultImage = ref('');
-const autoOpen = ref(false), autoEditingId = ref(''), autoName = ref(''), autoAccountIds = ref([]);
+const autoOpen = ref(false), autoEditingId = ref(''), autoRevision = ref(null), autoName = ref(''), autoAccountIds = ref([]);
 const autoKinds = ref(['normal', 'photo', 'gesture', 'code', 'location']), autoCourseFilters = ref([]);
 const autoWindows = ref([]);
 const autoInterval = ref(30), autoEnabled = ref(true);
@@ -379,6 +379,7 @@ async function revokeLink(group) {
 
 function openAutoDialog(group = null) {
   autoEditingId.value = group?.id || '';
+  autoRevision.value = group?.revision ?? null;
   autoName.value = group?.name || '';
   autoAccountIds.value = group ? [...group.account_ids] : [];
   autoKinds.value = group ? [...group.kinds] : ['normal', 'photo', 'gesture', 'code', 'location'];
@@ -456,7 +457,7 @@ async function saveAutoGroup() {
       enabled: autoEnabled.value, location: null,
     };
     const result = autoEditingId.value
-      ? await api.updateAttendanceAutoGroup(autoEditingId.value, payload)
+      ? await api.updateAttendanceAutoGroup(autoEditingId.value, { ...payload, ...(autoRevision.value ? { revision: autoRevision.value } : {}) })
       : await api.createAttendanceAutoGroup(payload);
     autoGroups.value = autoEditingId.value
       ? autoGroups.value.map(group => group.id === result.id ? result : group)
@@ -492,7 +493,7 @@ async function scanAuto(group) {
 async function deleteAuto(group) {
   if (!window.confirm(`删除自动签到分组“${group.name}”？`)) return;
   try {
-    await api.deleteAttendanceAutoGroup(group.id);
+    await api.deleteAttendanceAutoGroup(group.id, group.revision);
     autoGroups.value = autoGroups.value.filter(item => item.id !== group.id);
     selection.value = autoGroups.value[0] ? { type: 'auto', id: autoGroups.value[0].id } : { type: '', id: '' };
     message.value = '自动签到分组已删除';

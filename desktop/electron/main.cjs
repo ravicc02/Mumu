@@ -2,11 +2,19 @@ const { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, 
 const { spawn } = require("node:child_process");
 const path = require("node:path");
 const http = require("node:http");
-const product = require("../product.json");
+const baseProduct = require("../product.json");
+let localProduct = {};
+try { localProduct = require("../product.local.json"); } catch { /* 公开版没有私有覆盖 */ }
+const product = { ...baseProduct, ...localProduct };
 const { resolveDataRoot } = require("./data-root.cjs");
 const { allowedProjectLink } = require("./external-links.cjs");
 const { createAuth, createUnavailableAuth, resolveOrigin } = require("./auth.cjs");
+const { openAuthorizePage } = require("./authorize-open.cjs");
 const { registerClipboard } = require("./clipboard.cjs");
+// 托管能力由私有层提供；公开版没有该文件时保持关闭。
+let createHostedRuntime = null;
+try { ({ createHostedRuntime } = require("./hosted-runtime.cjs")); } catch { /* 未注入私有层 */ }
+const hostedMode = Boolean(createHostedRuntime);
 const { createBootstrap, verifyBackendHealth } = require("./bootstrap.cjs");
 const { readWindowsLocation } = require("./windows-location.cjs");
 const { executableName, createLinuxAutoLaunch } = require("./platform/index.cjs");
@@ -17,14 +25,32 @@ let bootstrap = null;
 let tray = null;
 let auth = null;
 let lastAuthStatus = "signed-out";
+let runtime = null;
+let runtimeEnv = null;
 let quitting = false;
+let previewServer = null;
 const isDev = !app.isPackaged;
+const { resolveDevPorts } = require("./dev-ports.cjs");
+// 打包版恒用默认端口，只有未打包开发模式才读取端口覆盖。
+const devPorts = resolveDevPorts({ packaged: app.isPackaged });
+const backendBase = `http://127.0.0.1:${devPorts.backend}`;
+// 并行开发预览必须显式开启：它同时放开单实例锁并改用独立数据目录。
+const parallelDev = isDev && process.env.MUMU_DEV_PARALLEL === "1";
 app.setName(product.name);
 if (process.platform === "win32") app.setAppUserModelId(product.appId);
-const singleInstance = app.requestSingleInstanceLock();
+if (parallelDev) {
+  const parallelRoot = process.env.MUMU_DATA || path.join(app.getPath("temp"), "mumu-dev-parallel");
+  process.env.MUMU_DATA = parallelRoot;
+  app.setPath("userData", parallelRoot);
+}
+const singleInstance = parallelDev ? true : app.requestSingleInstanceLock();
 if (!singleInstance) app.quit();
 
 function dataRoot() {
+  return runtimeEnv?.MUMU_DATA || resolveDataRoot({ home:app.getPath("home"), product });
+}
+
+function authDataRoot() {
   return resolveDataRoot({ home:app.getPath("home"), product });
 }
 
@@ -47,7 +73,7 @@ function waitForBackend(timeoutMs = 60000) {
       if (done) return;
       let handled = false;
       const next = () => { if (!handled) { handled = true; retry(); } };
-      const request = http.get("http://127.0.0.1:8877/api/health", (response) => {
+      const request = http.get(`${backendBase}/api/health`, { headers: runtimeEnv ? { "X-Mumu-Local-Key": runtime.localKey } : {} }, (response) => {
         if (response.statusCode !== 200) { response.resume(); next(); return; }
         let body = ''; response.setEncoding('utf8');
         response.on('data', chunk => { body += chunk; if (body.length > 16384) response.destroy(new Error('Invalid health response')); });
@@ -88,14 +114,15 @@ function startBackend(pythonCommand) {
         "--host",
         "127.0.0.1",
         "--port",
-        "8877"
+        String(devPorts.backend)
       ]
-    : ["--host", "127.0.0.1", "--port", "8877"];
+    : ["--host", "127.0.0.1", "--port", String(devPorts.backend)];
   backendProcess = spawn(command, args, {
     cwd: backendDirectory(),
     windowsHide: true,
     env: {
       ...process.env,
+      ...(runtimeEnv || {}),
       PYTHONUNBUFFERED: "1"
     }
   });
@@ -179,20 +206,45 @@ async function createWindow() {
   mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
     callback(permission === "geolocation" && webContents === mainWindow.webContents);
   });
+  if (hostedMode) {
+    mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
+      { urls: [`${backendBase}/*`, `ws://127.0.0.1:${devPorts.backend}/*`] },
+      (details, callback) => {
+        const headers = { ...details.requestHeaders };
+        if (runtimeEnv && details.webContentsId === mainWindow?.webContents.id) headers["X-Mumu-Local-Key"] = runtime.localKey;
+        callback({ requestHeaders: headers });
+      }
+    );
+  }
   bootstrap = createBootstrap({
     packaged: app.isPackaged, backendDirectory: backendDirectory(),
     dataRoot: dataRoot(),
     python: configuredPythonCommand(),
     onReady: async python => {
-      try { await waitForBackend(1500); return; } catch (error) { if (error.code === 'VERSION_MISMATCH') throw error; }
+      if (!hostedMode) {
+        try { await waitForBackend(1500); return; } catch (error) { if (error.code === 'VERSION_MISMATCH') throw error; }
+        startBackend(python);
+        await waitForBackend();
+        return;
+      }
+      if (!runtimeEnv) throw new Error("请先登录或选择游客登录");
+      if (backendProcess) { await waitForBackend(); return; }
+      // 不能复用同版本但属于其他身份或实例的后端。
+      const net = require("node:net");
+      const occupied = await new Promise(resolve => {
+        const socket = net.connect({ host: "127.0.0.1", port: devPorts.backend });
+        socket.once("connect", () => { socket.destroy(); resolve(true); });
+        socket.once("error", () => resolve(false));
+      });
+      if (occupied) throw new Error(`${devPorts.backend} 端口已有服务，请先关闭对应应用；不会接管或结束该进程。`);
       startBackend(python);
       await waitForBackend();
     }
   });
-  void bootstrap.check();
+  if (!hostedMode) void bootstrap.check();
 
   if (isDev) {
-    await mainWindow.loadURL("http://127.0.0.1:5174");
+    await mainWindow.loadURL(`http://127.0.0.1:${devPorts.devWindow}`);
   } else {
     await mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
   }
@@ -205,6 +257,20 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   createTray();
   await createWindow();
+  if (isDev && hostedMode) {
+    const { createDevPreview } = require('./dev-preview.cjs');
+    const previewOrigin = `http://127.0.0.1:${devPorts.preview}`;
+    previewServer = createDevPreview({
+      invoke: invokeDevPreview,
+      localKey: () => runtimeEnv ? runtime.localKey : '',
+      origin: previewOrigin,
+      port: devPorts.bridge,
+      backendPort: devPorts.backend
+    });
+    previewServer.on('error', () => console.warn(`浏览器开发接入未启动，请检查开发接入端口 ${devPorts.bridge}。`));
+    previewServer.listen(devPorts.bridge, '127.0.0.1');
+    console.log(`[preview] 浏览器预览入口 ${previewOrigin}`);
+  }
 });
 
 app.on("window-all-closed", () => {
@@ -219,6 +285,7 @@ app.on("activate", () => {
 
 app.on("before-quit", () => {
   quitting = true;
+  previewServer?.close();
   auth?.dispose();
   if (tray) {
     tray.destroy();
@@ -255,7 +322,8 @@ function authService() {
     const origin = resolveOrigin(product, process.env, app.isPackaged);
     auth = !origin ? createUnavailableAuth() : createAuth({
       origin,
-      dataRoot: dataRoot(),
+      dataRoot: authDataRoot(),
+      isolateSession: origin !== resolveOrigin(product),
       safeStorage,
       openExternal: url => shell.openExternal(url),
       notify: value => {
@@ -270,11 +338,105 @@ function authService() {
   return auth;
 }
 
-for (const [channel, action] of [["get", "state"], ["login", "login"], ["cancel", "cancel"], ["guest", "guest"], ["logout", "logout"]]) {
-  ipcMain.handle("app:auth:" + channel, event => {
-    if (!ownWindowRequest(event)) throw new Error("登录操作来源无效");
-    return authService()[action]();
+async function ensureRuntimeIdle() {
+  if (!hostedMode || !backendProcess || !runtime) return;
+  const response = await fetch(`${backendBase}/api/hosted/idle`, {
+    headers: { "X-Mumu-Local-Key": runtime.localKey }, signal: AbortSignal.timeout(15000)
   });
+  if (!response.ok) throw new Error("请先停止任务并关闭账号浏览器，再切换登录身份。");
+}
+
+async function stopOwnedBackend() {
+  const process = backendProcess;
+  if (!process) return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("本机服务尚未退出，请稍后重试。")), 15000);
+    process.once("exit", () => { clearTimeout(timer); resolve(); });
+    process.kill();
+  });
+  runtimeEnv = null;
+}
+
+for (const [channel, action] of [["get", "state"], ["login", "login"], ["cancel", "cancel"], ["guest", "guest"], ["logout", "logout"]]) {
+  ipcMain.handle("app:auth:" + channel, async event => {
+    if (!ownWindowRequest(event)) throw new Error("登录操作来源无效");
+    return performAuth(action);
+  });
+}
+
+async function performAuth(action) {
+    if (hostedMode && ["login", "guest", "logout"].includes(action)) await ensureRuntimeIdle();
+    if (hostedMode && action === "login" && authService().state().status === "signed-in") throw new Error("请先退出当前账号。");
+    if (hostedMode && action === "login") await stopOwnedBackend();
+    const result = await authService()[action]();
+    if (hostedMode && action === "logout" && result.status === "signed-out") await stopOwnedBackend();
+    return result;
+}
+
+ipcMain.handle("app:hosted:prepare", async event => {
+  if (!ownWindowRequest(event)) throw new Error("启动操作来源无效");
+  return prepareHosted();
+});
+async function prepareHosted() {
+  if (!hostedMode) throw new Error("当前版本不支持托管功能");
+  const service = authService();
+  const state = await service.refresh();
+  if (!runtime) runtime = createHostedRuntime({
+    root: authDataRoot(),
+    origin: resolveOrigin(product, process.env, app.isPackaged),
+    officialOrigin: resolveOrigin(product),
+  });
+  const next = service.runtimeEnvironment(runtime);
+  const runtimeIdentityKeys = ["MUMU_DATA", "MUMU_HOSTED_MODE", "MUMU_HOSTED_USER", "MUMU_HOSTED_TOKEN", "MUMU_HOSTED_URL"];
+  if (runtimeEnv && runtimeIdentityKeys.some(key => runtimeEnv[key] !== next[key])) {
+    await ensureRuntimeIdle();
+    await stopOwnedBackend();
+  }
+  runtimeEnv = next;
+  return { mode: state.status };
+}
+
+ipcMain.handle("app:hosted:call", async (event, action, payload = {}) => {
+  if (!ownWindowRequest(event)) throw new Error("托管操作来源无效");
+  return performHosted(action, payload);
+});
+async function performHosted(action, payload = {}) {
+  if (!hostedMode) throw new Error("当前版本不支持托管功能");
+  if (action === "stopActive") {
+    if (!backendProcess) return { ok: true };
+    const response = await fetch(`${backendBase}/api/hosted/stop-active`, {
+      method: "POST", headers: { "X-Mumu-Local-Key": runtime.localKey }, signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) throw new Error("停止尚未完成，请稍后重试。");
+    await ensureRuntimeIdle();
+    await stopOwnedBackend();
+    return { ok: true };
+  }
+  const service = authService();
+  const routes = { entrance: ["entrance"], rotate: ["entrance", "POST"], revoke: ["entrance", "DELETE"], groups: ["groups"], accounts: ["accounts"] };
+  if (action === "openEntrance") {
+    // 一键创建：没有可用入口时先建立，再打开授权网页；交接或打开失败保留入口并可重试。
+    return openAuthorizePage({
+      hostedRequest: (route, method = "GET", body) => service.hostedRequest(route, method, body),
+      origin: resolveOrigin(product, process.env, app.isPackaged),
+      openExternal: url => shell.openExternal(url),
+    });
+  }
+  if (action === "saveGroup") return service.hostedRequest("/api/hosted/groups" + (payload.id ? "/" + encodeURIComponent(payload.id) : ""), payload.id ? "PUT" : "POST", payload.data);
+  if (action === "deleteGroup") return service.hostedRequest("/api/hosted/groups/" + encodeURIComponent(payload.id) + "?revision=" + encodeURIComponent(payload.revision), "DELETE");
+  if (!routes[action]) throw new Error("托管操作无效");
+  const [route, method = "GET"] = routes[action];
+  return service.hostedRequest("/api/hosted/" + route, method);
+}
+
+async function invokeDevPreview(method, args) {
+  if (!isDev || !hostedMode || !Array.isArray(args) || args.length > 2) throw new Error('开发操作无效');
+  if (method === 'auth' && ['state', 'login', 'cancel', 'guest', 'logout'].includes(args[0])) return performAuth(args[0]);
+  if (method === 'prepare' && !args.length) return prepareHosted();
+  if (method === 'bootstrap' && ['get', 'check'].includes(args[0])) return bootstrap[args[0]]();
+  if (method === 'hosted' && ['entrance', 'rotate', 'revoke', 'groups', 'accounts', 'openEntrance', 'saveGroup', 'deleteGroup', 'stopActive'].includes(args[0])) return performHosted(...args);
+  if (method === 'openExternal' && typeof args[0] === 'string' && allowedProjectLink(args[0])) { await shell.openExternal(args[0]); return true; }
+  throw new Error('开发操作无效');
 }
 
 function loginItemOptions() {

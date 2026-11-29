@@ -4,7 +4,12 @@ import asyncio
 import json
 from typing import Any
 
-from ..assignments.quiz_adapter import QuizAnswerSheet, generate_answers
+from ..assignments.quiz_adapter import (
+    QuizAnswerSheet,
+    generate_answers,
+    positional_choices_valid,
+    positional_fill_verified,
+)
 from ..assignments.readiness import assess_questions
 
 
@@ -34,6 +39,11 @@ def _answer_map(extracted: dict[str, Any], answer_sheet: QuizAnswerSheet) -> dic
         if len(answer_sheet.answers) != len(answers):
             detail = "包含重复作答单元"
         raise LearningQuizError(f"模型答案与章节题号无法一一对应：{detail}")
+    for unit in extracted.get("units") or []:
+        if unit["kind"] not in {"sort", "match"}:
+            continue
+        if not positional_choices_valid(unit, answers[unit["unit_id"]]):
+            raise LearningQuizError(f"第 {unit['question_no']} 题的答案不符合下拉选项或题目要求")
     return answers
 
 
@@ -51,6 +61,9 @@ def _verify_filled(extracted: dict[str, Any], filled: list[dict[str, Any]], answ
             checked = [str(value).strip() for value in result.get("checked") or []]
             needs_hidden = unit.get("verification", "hidden") == "hidden"
             if sorted(checked) != sorted(expected) or (needs_hidden and not result.get("hidden_value")):
+                invalid.append(unit_id)
+        elif unit["kind"] in {"sort", "match"}:
+            if not positional_fill_verified(unit, answers[unit_id], result):
                 invalid.append(unit_id)
         elif unit["kind"] == "shared":
             try:

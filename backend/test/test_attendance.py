@@ -36,6 +36,7 @@ from app.services.attendance.service import (
     group_scan_window_open,
 )
 from app.services.attendance.routes import attendance_router, public_share_batch
+from app.services.attendance.store import AttendanceStore
 from app.services.attendance.relay import (
     GROUP_IDLE_POLL_SECONDS,
     OFFICIAL_RELAY_BASE_URL,
@@ -45,6 +46,7 @@ from app.services.attendance.relay import (
     _avatar_data,
     relay_app,
     relay_monitor_delay,
+    verify_website_user,
 )
 
 
@@ -168,6 +170,28 @@ class AttendanceTests(unittest.IsolatedAsyncioTestCase):
     def batch(self): return self.service.store.create_batch([row['id'] for row in self.rows])
     async def finished(self,identifier): await self.service.tasks[identifier]; return self.service.store.batch(identifier)
 
+    async def test_reservation_failure_prevents_platform_submission(self):
+        reserve = AsyncMock(side_effect=RuntimeError('自动执行权已失效'))
+        self.service.hosted_execution_reserve = reserve
+        batch = self.batch()
+        self.service.start(batch['id'], SignInput())
+        result = await self.finished(batch['id'])
+        self.assertEqual(reserve.await_count, 2)
+        self.assertEqual(self.submissions, [])
+        self.assertNotIn('succeeded', [item['status'] for item in result['items']])
+
+    async def test_reservation_precedes_each_platform_submission(self):
+        reserved = []
+        async def reserve(item):
+            self.assertNotIn(item['account_id'], self.submissions)
+            reserved.append(item['account_id'])
+        self.service.hosted_execution_reserve = reserve
+        batch = self.batch()
+        self.service.start(batch['id'], SignInput())
+        result = await self.finished(batch['id'])
+        self.assertEqual(result['completed'], 2)
+        self.assertCountEqual(reserved, self.submissions)
+
     async def test_verified_batch_receipts_survive_cleanup_errors_and_repeated_execution(self):
         self.cleanup_error=True
         batch=self.batch(); self.service.start(batch['id'],SignInput()); result=await self.finished(batch['id'])
@@ -262,6 +286,25 @@ class AttendanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(updated['enabled']); self.assertEqual(updated['name'],'自动组 2')
         self.service.store.delete_auto_group(group['id'])
         self.assertEqual(self.service.store.auto_groups(),[])
+
+    async def test_auto_group_store_shares_local_groups_and_isolates_cloud_projections(self):
+        account_ids = [self.accounts[0]['id']]
+        local = self.service.store.create_auto_group('本机组', account_ids, ['normal'])
+        first_owner = 'a' * 32
+        second_owner = 'b' * 32
+        first = AttendanceStore(self.db, first_owner, include_local=False)
+        second = AttendanceStore(self.db, second_owner, include_local=False)
+        cloud = first.create_auto_group('官网组', account_ids, ['normal'])
+        self.assertEqual([row['id'] for row in self.service.auto_groups()], [local['id']])
+        self.service.auto_group_owner = first_owner
+        self.assertEqual({row['id'] for row in self.service.auto_groups()}, {local['id'], cloud['id']})
+        self.service.auto_group_owner = second_owner
+        self.assertEqual([row['id'] for row in self.service.auto_groups()], [local['id']])
+        with self.assertRaises(KeyError):
+            second.delete_auto_group(cloud['id'])
+        with self.assertRaises(KeyError):
+            first.delete_auto_group(local['id'])
+        self.assertTrue(first.auto_group(cloud['id'])['enabled'])
 
     async def test_new_auto_group_defaults_to_thirty_second_scan_interval(self):
         group=self.service.store.create_auto_group(
@@ -890,37 +933,132 @@ class AttendanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved['base_url'],'https://sign.example.com')
         self.assertEqual(saved['admin_secret'],'s'*32)
         gateway.configure.assert_awaited_once_with(
-            'https://sign.example.com','s'*32,mode='custom',official_admin_secret='',
+            'https://sign.example.com','s'*32,mode='custom',
         )
 
-    async def test_official_relay_uses_backend_secret_without_exposing_it(self):
-        secret='o'*32
-        state={'base_url':OFFICIAL_RELAY_BASE_URL,'mode':'official','official':True,'configured':True,'admin_secret_configured':True}
+    async def test_official_relay_uses_login_without_storing_credentials(self):
+        token='account-session-token'
+        state={'base_url':'https://relay.test','mode':'official','official':True,'configured':True,'admin_secret_configured':False}
         gateway=SimpleNamespace(
             groups=AsyncMock(return_value=[]),create_group=AsyncMock(),revoke_group=AsyncMock(),
-            base_url=OFFICIAL_RELAY_BASE_URL,admin_secret=secret,mode='official',
-            official_admin_secret=secret,settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
+            base_url='https://custom.example.com',admin_secret='s'*32,mode='custom',
+            official_token=token,settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
         )
         app=FastAPI(); app.include_router(attendance_router(self.service,gateway))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
-            current=await client.get('/api/attendance/relay')
-            self.assertEqual(current.status_code,200,current.text)
-            self.assertEqual(current.json()['mode'],'official')
-            self.assertTrue(current.json()['official'])
-            self.assertNotIn('admin_secret',current.json())
-            self.assertNotIn(secret,current.text)
-            with patch('app.services.attendance.relay.RelayClient.health',AsyncMock(return_value={'ok':True})), \
-                 patch('app.services.attendance.relay.RelayClient.close',AsyncMock(return_value=None)):
+        requests=[]
+
+        def mock_relay(request):
+            requests.append(request)
+            return httpx.Response(200,json={'ok':True,'groups':[]})
+
+        def relay_http(relay):
+            if relay.client is None:
+                relay.client = httpx.AsyncClient(transport=httpx.MockTransport(mock_relay))
+            return relay.client
+
+        with patch('app.services.attendance.routes.OFFICIAL_RELAY_BASE_URL','https://relay.test'), \
+             patch.object(RelayClient,'http',relay_http):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
+                current=await client.get('/api/attendance/relay')
+                self.assertEqual(current.status_code,200,current.text)
+                self.assertTrue(current.json()['official_available'])
+                self.assertTrue(current.json()['official_configured'])
+                self.assertNotIn('admin_secret',current.json())
+                self.assertNotIn(token,current.text)
                 response=await client.put('/api/attendance/relay',json={'mode':'official'})
         self.assertEqual(response.status_code,200,response.text)
-        self.assertNotIn(secret,response.text)
-        saved=self.db.get_setting('attendance_relay')
-        self.assertEqual(saved['mode'],'official')
-        self.assertEqual(saved['base_url'],OFFICIAL_RELAY_BASE_URL)
-        self.assertEqual(saved['admin_secret'],secret)
-        gateway.configure.assert_awaited_once_with(
-            OFFICIAL_RELAY_BASE_URL,secret,mode='official',official_admin_secret=secret,
+        self.assertNotIn(token,response.text)
+        self.assertEqual(self.db.get_setting('attendance_relay'),{'mode':'official'})
+        self.assertEqual([request.url.path for request in requests],['/api/health','/api/admin/groups'])
+        self.assertNotIn('authorization',requests[0].headers)
+        self.assertEqual(requests[1].headers['authorization'],'Bearer '+token)
+        self.assertNotIn('x-mumu-share-secret',requests[1].headers)
+        gateway.configure.assert_awaited_once_with('https://relay.test','',mode='official')
+
+    async def test_official_relay_without_injected_address_reports_and_sends_nothing(self):
+        state={'base_url':'','mode':'official','official':True,'configured':False,'admin_secret_configured':False}
+        gateway=SimpleNamespace(
+            groups=AsyncMock(return_value=[]),create_group=AsyncMock(),revoke_group=AsyncMock(),
+            base_url='',admin_secret='',mode='official',official_token='',
+            settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
         )
+        app=FastAPI(); app.include_router(attendance_router(self.service,gateway))
+        with patch('app.services.attendance.routes.OFFICIAL_RELAY_BASE_URL',''), \
+             patch('app.services.attendance.relay.RelayClient.health',AsyncMock(return_value={'ok':True})) as health:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
+                current=await client.get('/api/attendance/relay')
+                response=await client.put('/api/attendance/relay',json={'mode':'official'})
+        self.assertEqual(current.status_code,200,current.text)
+        self.assertFalse(current.json()['official_available'])
+        self.assertFalse(current.json()['official_configured'])
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn('官方中继地址',response.text)
+        health.assert_not_awaited()
+        gateway.configure.assert_not_awaited()
+        self.assertIsNone(self.db.get_setting('attendance_relay'))
+
+    async def test_official_relay_without_credential_does_not_switch(self):
+        state={'base_url':'','mode':'official','official':True,'configured':False,'admin_secret_configured':False}
+        gateway=SimpleNamespace(
+            groups=AsyncMock(return_value=[]),create_group=AsyncMock(),revoke_group=AsyncMock(),
+            base_url='https://custom.example.com',admin_secret='s'*32,mode='custom',official_token='',
+            settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
+        )
+        app=FastAPI(); app.include_router(attendance_router(self.service,gateway))
+        with patch('app.services.attendance.routes.OFFICIAL_RELAY_BASE_URL','https://relay.test'), \
+             patch('app.services.attendance.relay.RelayClient.health',AsyncMock(return_value={'ok':True})) as health:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
+                response=await client.put('/api/attendance/relay',json={'mode':'official'})
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn('请登录 Mumu',response.text)
+        self.assertNotIn('s'*32,response.text)
+        health.assert_not_awaited()
+        gateway.configure.assert_not_awaited()
+        self.assertIsNone(self.db.get_setting('attendance_relay'))
+
+    async def test_official_relay_already_active_is_not_rewritten(self):
+        state={'base_url':'https://relay.test','mode':'official','official':True,'configured':True,'admin_secret_configured':False}
+        gateway=SimpleNamespace(
+            groups=AsyncMock(return_value=[]),create_group=AsyncMock(),revoke_group=AsyncMock(),
+            base_url='https://relay.test',admin_secret='',mode='official',official_token='login-session',
+            settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
+        )
+        app=FastAPI(); app.include_router(attendance_router(self.service,gateway))
+        with patch('app.services.attendance.routes.OFFICIAL_RELAY_BASE_URL','https://relay.test'), \
+             patch('app.services.attendance.relay.RelayClient.health',AsyncMock(return_value={'ok':True})) as health:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
+                response=await client.put('/api/attendance/relay',json={'mode':'official'})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertTrue(response.json()['official'])
+        health.assert_not_awaited()
+        gateway.configure.assert_not_awaited()
+        self.assertIsNone(self.db.get_setting('attendance_relay'))
+
+    async def test_relay_domain_switch_is_blocked_while_links_are_bound(self):
+        state={'base_url':'https://old.example.com','mode':'custom','official':False,'configured':True,'admin_secret_configured':True}
+        gateway=SimpleNamespace(
+            groups=AsyncMock(return_value=[]),create_group=AsyncMock(),revoke_group=AsyncMock(),
+            base_url='https://old.example.com',admin_secret='s'*32,mode='custom',
+            settings=lambda:state,configure=AsyncMock(),ensure_started=AsyncMock(),
+        )
+        app=FastAPI(); app.include_router(attendance_router(self.service,gateway))
+        self.service.store.initialize()
+        with self.service.database_provider().connect() as db:
+            db.execute('''INSERT INTO attendance_qr_groups(
+                id,name,remote_group_id,account_ids_json,link_ciphertext,requires_pin,created_at,
+                revoked,last_remote_run_id,last_batch_id,last_status,last_scan_at,updated_at)
+              VALUES('bound-group','已绑定分组','remote-group','["account-1"]','cipher',0,?,
+                0,NULL,NULL,'waiting',NULL,?)''',(time.time(),time.time()))
+        self.assertTrue(self.service.store.live_qr_groups())
+        with patch('app.services.attendance.relay.RelayClient.health',AsyncMock(return_value={'ok':True})):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://owner') as client:
+                response=await client.put('/api/attendance/relay',json={
+                    'mode':'custom','base_url':'https://new.example.com','admin_secret':'s'*32,
+                })
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn('已有扫码链接绑定',response.text)
+        gateway.configure.assert_not_awaited()
+        self.assertIsNone(self.db.get_setting('attendance_relay'))
 
     async def test_cancellation_preserves_unconfirmed_submit(self):
         entered=asyncio.Event()
@@ -1581,6 +1719,92 @@ class AttendanceTests(unittest.IsolatedAsyncioTestCase):
         result=await self.finished(batch['id'])
         self.assertEqual(result['completed'],2)
         self.assertEqual(len(self.submissions),2)
+
+    async def test_official_relay_verifies_sessions_and_enforces_account_ownership(self):
+        sessions={'alice-token':'a'*32, 'bob-token':'b'*32}
+
+        def website(request):
+            self.assertEqual(str(request.url),'https://site.example/api/auth/me')
+            owner=sessions.get(request.headers['authorization'].removeprefix('Bearer '))
+            return httpx.Response(200,json={'user':{'id':owner}}) if owner else httpx.Response(401)
+
+        verify_user=verify_website_user('https://site.example',transport=httpx.MockTransport(website))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'MUMU_PUBLIC_BASE_URL':'https://relay.example'}):
+            store=RelayStore(Path(directory)/'relay.sqlite3','x'*32)
+            legacy=store.create_group(name='legacy',items=[],base_url='https://relay.example')
+            secret='s'*32
+            app=relay_app(store,secret,verify_user=verify_user)
+            alice={'Authorization':'Bearer alice-token'}
+            bob={'Authorization':'Bearer bob-token'}
+            groups='/api/admin/groups'
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://relay.example') as client:
+                for headers in ({}, {'Authorization':'Bearer invalid'}, {'X-Mumu-Share-Secret':secret}):
+                    self.assertEqual((await client.get(groups,headers=headers)).status_code,401)
+
+                first=await client.post(groups,headers=alice,json={'name':'Alice'})
+                second=await client.post(groups,headers=bob,json={'name':'Bob'})
+                self.assertEqual(first.status_code,200,first.text)
+                self.assertEqual(second.status_code,200,second.text)
+                first,second=first.json(),second.json()
+                first_path=groups+'/'+first['id']
+                ids=','.join([first['id'],second['id'],legacy['id']])
+                visible=await client.get(groups,headers=bob,params={'ids':ids})
+                self.assertEqual([group['id'] for group in visible.json()['groups']],[second['id']])
+                self.assertEqual((await client.get(first_path,headers=bob)).status_code,404)
+                self.assertEqual((await client.post(first_path+'/revoke',headers=bob)).status_code,404)
+                self.assertEqual((await client.get(groups+'/'+legacy['id'],headers=alice)).status_code,404)
+
+                public={'Authorization':'Bearer '+first['url'].split('#',1)[1]}
+                capture=await client.post('/api/qr/capture',headers=public,json={
+                    'text':'https://mobilelearn.chaoxing.com/widget/sign/e?id=404&enc=firstcode1234','source':'image',
+                })
+                self.assertEqual(capture.status_code,200,capture.text)
+                run='/runs/'+capture.json()['run_id']+'/status'
+                self.assertEqual((await client.post(first_path+run,headers=bob,json={'status':'failed'})).status_code,404)
+                self.assertEqual((await client.post(groups+'/'+second['id']+run,headers=bob,json={'status':'failed'})).status_code,404)
+                self.assertEqual((await client.post(first_path+run,headers=alice,json={'status':'failed'})).status_code,200)
+
+                created=await client.post('/api/admin/sessions',headers=alice,json={})
+                self.assertEqual(created.status_code,200,created.text)
+                session_path='/api/admin/sessions/'+created.json()['id']
+                self.assertEqual((await client.get(session_path,headers=alice)).status_code,200)
+                self.assertEqual((await client.get(session_path,headers=bob)).status_code,404)
+                self.assertEqual((await client.post(session_path+'/ack',headers=bob)).status_code,404)
+
+                del sessions['alice-token']
+                self.assertEqual((await client.get(first_path,headers=alice)).status_code,401)
+                sessions['alice-renewed']='a'*32
+                renewed={'Authorization':'Bearer alice-renewed'}
+                self.assertEqual((await client.get(first_path,headers=renewed)).status_code,200)
+
+    async def test_official_relay_links_survive_token_refresh_and_stay_scoped(self):
+        first,second='a'*32,'b'*32
+        account_ids=[self.accounts[0]['id']]
+        base_url='https://relay.example'
+        url=base_url+'/qr/#link'
+        with patch('app.services.attendance.relay.OFFICIAL_RELAY_BASE_URL',base_url):
+            owner_gateway=RemoteShareGateway(self.service,'','')
+            owner_gateway.set_official_session(first,'alice-token')
+            owner_gateway.configure_sync('','','official')
+            encrypted=owner_gateway.link_cipher.encrypt(url.encode()).decode()
+            group=self.service.store.create_qr_group('Alice', account_ids,'remote-group',encrypted,relay_owner=first)
+            await owner_gateway.close()
+
+            restarted=RemoteShareGateway(self.service,'','')
+            restarted.set_official_session(first,'alice-renewed')
+            restarted.configure_sync('','','official')
+            self.assertEqual((await restarted.groups())[0]['url'],url)
+            await restarted.configure(base_url,'','official')
+
+            for user,token in ((second,'bob-token'),('','')):
+                gateway=RemoteShareGateway(self.service,'','')
+                gateway.set_official_session(user,token)
+                gateway.configure_sync('','','official')
+                self.assertEqual(await gateway.groups(),[])
+                with self.assertRaises(KeyError):
+                    gateway.own_record(group)
+                await gateway.close()
+            await restarted.close()
 
     async def test_remote_relay_group_supports_repeated_runs_until_revoked(self):
         directory=tempfile.TemporaryDirectory()

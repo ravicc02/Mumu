@@ -27,3 +27,7 @@ export function assignmentExpired(item, now = new Date()) {
   const deadline = assignmentDeadline(item, now);
   return deadline !== null && deadline.getTime() < now.getTime();
 }
+
+export function assignmentOutstanding(item, now = new Date()) {
+  return ["unfinished", "未交", "未完成"].includes(item.status) && !assignmentExpired(item, now);
+}

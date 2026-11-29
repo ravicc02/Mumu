@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld("desktopApi", {
   getAutoLaunch: () => ipcRenderer.invoke("app:get-auto-launch"),
   setAutoLaunch: enabled => ipcRenderer.invoke("app:set-auto-launch",Boolean(enabled)),
   openExternal: url => ipcRenderer.invoke("app:open-project-link",url),
+  hostedPrepare: () => ipcRenderer.invoke("app:hosted:prepare"),
+  hosted: (action, payload) => ipcRenderer.invoke("app:hosted:call", action, payload),
   auth: {
     state: () => ipcRenderer.invoke("app:auth:get"),
     login: () => ipcRenderer.invoke("app:auth:login"),

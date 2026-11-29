@@ -50,6 +50,15 @@ def create_app(data_path: str | Path | None = None, public_dir: str | Path | Non
     ip_limit, email_limit = RateLimiter(30, 600, clock), RateLimiter(8, 600, clock)
     app = FastAPI(title="Mumu site", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
+    # 闭源业务模块不拥有独立账号体系；配置明确启用后复用官网会话。
+    if os.environ.get("MUMU_HOSTED_ENABLED") == "1":
+        from hosted.app import install, install_authorization
+        hosted_store, identity, desktop = install(
+            app, store, os.environ.get("MUMU_HOSTED_DB") or store.path.with_name("hosted.sqlite3"),
+            clock=clock, origin=site_origin)
+        key = os.environ.get("MUMU_HOSTED_ENCRYPTION_KEY")
+        if key:
+            install_authorization(app, hosted_store, identity, desktop, key, os.environ.get("MUMU_CHROME_PATH"))
 
     @app.middleware("http")
     async def secure(request: Request, call_next):
@@ -60,8 +69,9 @@ def create_app(data_path: str | Path | None = None, public_dir: str | Path | Non
             if request.headers.get("content-length", "0") != "0" and "application/json" not in request.headers.get("content-type", ""):
                 return JSONResponse({"error": "请求格式无效"}, status_code=415)
         response = await call_next(request)
+        policy = CSP.replace("img-src 'self' data:", "img-src 'self' data: blob:") if request.url.path.startswith("/authorize/") else CSP
         response.headers.update({
-            "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+            "Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer", "Permissions-Policy": "geolocation=(), camera=(), microphone=()"})
         if request.url.path.startswith("/api/") or request.url.path == "/login":
             response.headers["Cache-Control"] = "no-store"
@@ -151,7 +161,11 @@ def create_app(data_path: str | Path | None = None, public_dir: str | Path | Non
 
     @app.get("/robots.txt")
     async def robots():
-        lines = ["User-agent: *", "Disallow: /login", "Disallow: /api/"] + ([f"Sitemap: {site_origin}/sitemap.xml"] if site_origin else [])
+        lines = ["User-agent: *", "Disallow: /login", "Disallow: /api/"]
+        if os.environ.get("MUMU_HOSTED_ENABLED") == "1":
+            lines.append("Disallow: /authorize/")
+        if site_origin:
+            lines.append(f"Sitemap: {site_origin}/sitemap.xml")
         return PlainTextResponse("\n".join(lines) + "\n")
 
     @app.get("/sitemap.xml")

@@ -9,7 +9,7 @@ import { checkRelease, readProduct, verifyReleaseAssets } from './release.mjs';
 import { verifyLinuxReleaseAssets } from './release-linux.mjs';
 
 export function publicAssetNames(version, artifactId = 'Mumu') {
-  return [`${artifactId}-${version}-windows-x64-setup.exe`, `Mumu-${version}-linux-x64.AppImage`, `Mumu-${version}-linux-amd64.deb`];
+  return [`${artifactId}-${version}-windows-x64-setup.exe`, `Mumu-${version}-linux-x64.AppImage`, `Mumu-${version}-linux-amd64.deb`, 'SHA256SUMS.txt', 'SHA256SUMS-linux-x64.txt'];
 }
 
 export function assertEditableRelease(release) {
@@ -37,8 +37,8 @@ export function manageRelease(action, tag, directory=path.join(projectRoot,'desk
   assertEditableRelease(release);
   if(action==='guard') return {tag,editable:true};
   const required = publicAssetNames(version, product.artifactId);
-  const names = required.slice(0, 1);
-  const linuxNames = required.slice(1);
+  const names = [required[0], 'SHA256SUMS.txt'];
+  const linuxNames = [...required.slice(1, 3), 'SHA256SUMS-linux-x64.txt'];
   if(action==='draft') {
     verifyReleaseAssets(directory,version);
     const assets=names.map(name=>path.join(directory,name));
@@ -53,7 +53,7 @@ export function manageRelease(action, tag, directory=path.join(projectRoot,'desk
   }
   if(action==='publish') {
     if(!release) throw new Error('Build the release draft first');
-    // 验收证据仅保留在构建记录；公开下载只含安装包，源码由 GitHub 标签归档提供。
+    // 公开安装包及校验和；内部验收记录仍保留在构建附件。
     if(release.assets.length!==required.length || !required.every(name=>release.assets.some(asset=>asset.name===name))) throw new Error('Windows and Linux draft release assets are incomplete');
     const download=fs.mkdtempSync(path.join(os.tmpdir(),'mumu-release-verify-'));
     try {

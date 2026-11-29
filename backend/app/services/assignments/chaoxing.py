@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import shutil
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -15,6 +16,7 @@ from playwright.async_api import BrowserContext, Page, Error as PlaywrightError,
 
 from ...db import Database, utc_now
 from ..runtime.browser import chrome_executable
+from ..platforms.chaoxing_courses import enrich_courses, read_memberships, require_courses, select_courses
 from .quiz_adapter import extract_questions
 from .readiness import assess_questions
 
@@ -436,10 +438,19 @@ def _parse_courses(html: str, base_url: str) -> list[dict[str, Any]]:
                 or _clean(name_element.get_text()),
                 "startDate": date_match.group(1) if date_match else "",
                 "ended": "课程已结束" in card_text,
+                "retired": "已退课" in card_text,
                 "url": url,
             }
         )
     return courses
+
+
+async def select_student_courses(context, student_courses, year, *, allow_fallback):
+    membership = await read_memberships(context.request) if student_courses else []
+    courses = enrich_courses(student_courses, membership or [], today=datetime.now().date())
+    selection = select_courses(courses, year, allow_fallback=allow_fallback)
+    require_courses(courses, selection, year, membership_verified=membership is not None)
+    return replace(selection, membership_verified=membership is not None)
 
 
 def _hidden_value(document: BeautifulSoup, element_id: str) -> str:
@@ -541,42 +552,41 @@ async def collect_assignments(
     academic_year: int,
     run_id: str | None = None,
     progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    *,
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
     account = database.get_account(account_id)
     if account["status"] != "ready":
         raise RuntimeError("账号尚未授权，请先通过“刷新 Cookie”完成学习通登录")
+    state_file = Path(account["storage_state_path"])
     async with async_playwright() as playwright:
-        context = await playwright.chromium.launch_persistent_context(
-            account["profile_dir"],
-            headless=True,
-            executable_path=str(chrome_executable()),
-            viewport={"width": 1440, "height": 1000},
-        )
-        page = await context.new_page()
+        browser = await playwright.chromium.launch(headless=True, executable_path=str(chrome_executable()))
         try:
-            restored_cookies = await _restore_storage_state(
-                context,
-                account["storage_state_path"],
-            )
+            try:
+                context = await browser.new_context(
+                    storage_state=str(state_file),
+                    viewport={"width": 1440, "height": 1000},
+                )
+            except (OSError, ValueError) as error:
+                raise RuntimeError("学习通授权快照缺失或无法读取，请刷新 Cookie") from error
+            page = await context.new_page()
+            restored_cookies = len(await context.cookies())
             course_list_url, course_html = await _fetch_course_list_html(
                 context,
                 page,
                 restored_cookies,
             )
             student_courses = _parse_courses(course_html, course_list_url)
-            courses = [
-                course
-                for course in student_courses
-                if course["startDate"].startswith(f"{academic_year}-")
-                and not course["ended"]
-            ]
+            selection = await select_student_courses(context, student_courses, academic_year, allow_fallback=allow_fallback)
+            courses = selection.courses
             logger.info('Student course list filtered', extra={'diagnostic_code':'collection.student_courses', 'diagnostic_data':{
                 'account_id':account_id, 'run_id':run_id, 'academic_year':academic_year, 'student_courses':len(student_courses),
                 'matched_courses':len(courses), 'ended_courses':sum(bool(item['ended']) for item in student_courses),
                 'missing_start_date':sum(not item['startDate'] for item in student_courses)}})
-            if not courses:
-                raise RuntimeError(f"已读取学生课程 {len(student_courses)} 门，没有符合 {academic_year} 年开课且未结束条件的课程"
-                                   if student_courses else '该账号“我学的课”暂无可读取的课程')
+            selected_classes = [(course['courseId'], course['classId']) for course in courses]
+            cache_years = database.seed_assignment_course_years(
+                account_id, {course['academicYear'] for course in courses},
+                selected_classes + list(selection.unavailable)) if run_id else set()
 
             collected: list[dict[str, Any]] = []
             errors: list[dict[str, Any]] = []
@@ -621,7 +631,7 @@ async def collect_assignments(
                             {
                                 "accountId": account_id,
                                 "platform": "chaoxing",
-                                "academicYear": academic_year,
+                                "academicYear": course["academicYear"],
                                 "semester": _semester_for(course["startDate"]),
                                 "courseName": course["courseName"],
                                 "courseId": course["courseId"],
@@ -659,6 +669,7 @@ async def collect_assignments(
                 except Exception as error:
                     errors.append({
                         "course_id": course.get("courseId", ""),
+                        "class_id": course.get("classId", ""),
                         "course_name": course.get("courseName", ""),
                         "error": str(error),
                     })
@@ -679,6 +690,11 @@ async def collect_assignments(
                 })
             return {
                 "assignments": collected,
+                "fallback": selection.fallback,
+                "scope_complete": selection.membership_verified and not selection.fallback,
+                "selected_classes": selected_classes,
+                "unavailable_classes": selection.unavailable,
+                "cache_years": cache_years,
                 "total_courses": len(courses),
                 "processed_courses": processed_courses,
                 "failed_courses": len(errors),
@@ -699,7 +715,7 @@ async def collect_assignments(
                 )
             raise
         finally:
-            await context.close()
+            await browser.close()
 
 
 async def refresh_session(

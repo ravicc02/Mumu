@@ -59,6 +59,24 @@ const callback = (flow, query, host) => new Promise((resolve, reject) => {
 });
 const flowOf = url => ({ port: Number(url.searchParams.get("port")), state: url.searchParams.get("state"), challenge: url.searchParams.get("challenge") });
 
+test("a development website does not load or overwrite the official session file", async () => {
+  const h = await harness();
+  try {
+    const file = path.join(h.dataRoot, "auth.json");
+    const official = JSON.stringify({ version: 1, user: { id: "official", email: "official@example.com" },
+      expires_at: Date.now() / 1000 + 3600, token: safeStorage.encryptString("official-token").toString("base64") });
+    fs.writeFileSync(file, official);
+    const preview = h.make({ isolateSession: true });
+    assert.equal((await preview.refresh()).status, "signed-out");
+    assert.deepEqual(h.site.log, []);
+    await preview.login();
+    const flow = flowOf(h.opened.at(-1));
+    assert.equal((await callback(flow, { code: h.site.issue(flow.challenge), state: flow.state })).status, 200);
+    assert.equal((await h.make({ isolateSession: true }).refresh()).status, "signed-in");
+    assert.equal(fs.readFileSync(file, "utf8"), official);
+  } finally { h.cleanup(); }
+});
+
 test("login opens the website login page with a loopback port, state and PKCE challenge", async () => {
   const h = await harness();
   try {
@@ -179,6 +197,62 @@ test("refresh drops an expired session, keeps the session offline, and nothing i
   } finally { h.auth.dispose(); h.cleanup(); }
 });
 
+test("取消兑换中的登录不会被迟到令牌覆盖", async () => {
+  let release, entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = await harness({ fetch: async (url, options) => {
+    if (url.endsWith('/api/auth/token')) { entered(); await gate; }
+    return fetch(url, options);
+  } });
+  try {
+    await h.auth.login();
+    const flow = flowOf(h.opened[0]);
+    const result = callback(flow, { code: h.site.issue(flow.challenge), state: flow.state });
+    await started;
+    h.auth.guest();
+    release();
+    assert.equal((await result).status, 410);
+    assert.equal(h.auth.state().status, 'guest');
+    assert.equal(h.site.sessions.size, 0);
+    assert.equal(fs.existsSync(path.join(h.dataRoot, 'auth.json')), false);
+  } finally { release(); h.auth.dispose(); h.cleanup(); }
+});
+
+test("basic_text never persists credentials even when encryption reports available", async () => {
+  const h = await harness({ safeStorage: { ...safeStorage, getSelectedStorageBackend: () => "basic_text" } });
+  try {
+    await h.auth.login();
+    const flow = flowOf(h.opened[0]);
+    await callback(flow, { code: h.site.issue(flow.challenge), state: flow.state });
+    assert.equal(h.auth.state().status, "signed-in");
+    assert.equal(h.auth.state().persistent, false);
+    assert.equal(fs.existsSync(path.join(h.dataRoot, "auth.json")), false);
+  } finally { h.auth.dispose(); h.cleanup(); }
+});
+
+test("failed remote logout preserves the session for a visible retry", async () => {
+  let blocked = false;
+  const h = await harness({ fetch: async (url, options) => {
+    if (blocked && url.endsWith("/api/auth/logout")) return new Response("{}", { status: 503 });
+    return fetch(url, options);
+  } });
+  try {
+    await h.auth.login();
+    const flow = flowOf(h.opened[0]);
+    await callback(flow, { code: h.site.issue(flow.challenge), state: flow.state });
+    blocked = true;
+    const failed = await h.auth.logout();
+    assert.equal(failed.status, "signed-in");
+    assert.match(failed.error, /退出.*重试/);
+    assert.equal(h.site.sessions.size, 1);
+    assert.equal(fs.existsSync(path.join(h.dataRoot, "auth.json")), true);
+    blocked = false;
+    assert.equal((await h.auth.logout()).status, "signed-out");
+    assert.equal(h.site.sessions.size, 0);
+  } finally { h.auth.dispose(); h.cleanup(); }
+});
+
 test("a saved session survives going offline", async () => {
   const h = await harness();
   try {
@@ -204,6 +278,11 @@ test("the service origin is configuration: product.json, or loopback in developm
 test("without a configured service the app reports unavailable and refuses every action", async () => {
   assert.equal(resolveOrigin({}, {}, true), null, "源码不带服务地址");
   assert.equal(resolveOrigin({}, { MUMU_AUTH_ORIGIN: "http://127.0.0.1:8890" }, true), null, "安装版不接受环境变量");
+  for (const hostname of ["localhost", "127.0.0.1"]) {
+    const localSite = `http://${hostname}:8890`;
+    assert.equal(resolveOrigin({}, { MUMU_AUTH_ORIGIN: localSite }, false), localSite);
+  }
+  assert.throws(() => resolveOrigin({}, { MUMU_AUTH_ORIGIN: "https://site.example" }, false), /官网地址无效/);
   const auth = createUnavailableAuth();
   assert.equal(auth.state().status, "unavailable");
   assert.equal((await auth.refresh()).status, "unavailable");

@@ -101,7 +101,14 @@
 </tbody>
 </table>
 
+## Edición de código abierto y edición oficial
+
+- **Mumu, edición de código abierto** ofrece en GitHub el código fuente completo para ejecutar la aplicación en local. El backend, la ejecución de tareas y el almacenamiento funcionan en el equipo. El código no incluye la configuración de los servidores oficiales.
+- **Mumu, edición oficial** se puede ejecutar tras la instalación. El instalador incluye las direcciones del sitio web y del servicio de retransmisión de asistencia de Mumu. Inicia sesión para usar el servicio oficial. En ambas ediciones, debes configurar tu servicio de modelos, tu clave de API y el modelo que quieras usar.
+
 ## Primeros pasos
+
+El instalador preconfigurado de la edición oficial está en preparación. Sigue estos pasos para los instaladores existentes en Releases.
 
 1. Descarga el instalador de Windows x64 desde [Releases](https://github.com/ravicc02/Mumu/releases).
 2. En el primer inicio, revisa la comprobación del entorno. Instala las dependencias que falten cuando sea posible o utiliza el comando manual mostrado si falla la instalación.

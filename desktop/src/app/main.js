@@ -1,5 +1,5 @@
 import { createApp } from "vue";
-import App from "./App.vue";
+import { installDevPreview } from "./lib/dev-preview.js";
 import "../styles/tokens.css";
 import "../styles/workbench.css";
 import "../styles/mascot.css";
@@ -19,4 +19,12 @@ addEventListener("keydown", event => {
   if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key !== "Shift") root.removeAttribute("data-pointer-focus");
 }, true);
 
-createApp(App).mount("#app");
+// 托管根界面由私有层提供；公开版没有该文件时仍挂载普通应用。
+installDevPreview().then(() => {
+  const hostedRootLoader = import.meta.glob("../features/hosted/HostedRoot.vue")["../features/hosted/HostedRoot.vue"];
+  if (window.desktopApi?.hostedPrepare && hostedRootLoader) {
+    hostedRootLoader().then(module => createApp(module.default).mount("#app"));
+  } else {
+    import("./App.vue").then(module => createApp(module.default).mount("#app"));
+  }
+});

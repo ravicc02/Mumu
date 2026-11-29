@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -13,7 +15,9 @@ from app.config import Settings
 from app.db import Database
 from app.services.assignments.automation_groups import (
     create_group,
+    public_group,
     record_discovery,
+    scan_due,
 )
 from app.services.assignments.readiness import assess_questions
 
@@ -42,7 +46,7 @@ class AssignmentAutomationGroupTests(unittest.IsolatedAsyncioTestCase):
             override.stop()
         self.temporary.cleanup()
 
-    def assignment(self, title, assessment, *, course="fixture-course"):
+    def assignment(self, title, assessment, *, course="fixture-course", run_id=None):
         identifier = self.database.upsert_assignment(
             self.account["id"],
             "chaoxing",
@@ -60,6 +64,7 @@ class AssignmentAutomationGroupTests(unittest.IsolatedAsyncioTestCase):
                 "assessment": assessment,
             },
             self.settings,
+            run_id=run_id,
         )
         return self.database.get_assignment(identifier)
 
@@ -103,6 +108,72 @@ class AssignmentAutomationGroupTests(unittest.IsolatedAsyncioTestCase):
             deleted = await client.delete(f"/api/assignment-auto-groups/{identifier}")
             self.assertEqual(deleted.status_code, 200, deleted.text)
             self.assertFalse((await client.get("/api/assignment-auto-groups")).json())
+
+    async def test_group_scan_interval_starts_at_completion(self):
+        group = self.group()
+        started_at = datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc)
+        finished_at = started_at + timedelta(seconds=85)
+        with patch("app.services.assignments.automation_groups.utc_now", return_value=started_at.isoformat()) as clock, patch.object(main, "dispatch_assignment_group_items", AsyncMock()):
+            async def collect(*args, **kwargs):
+                clock.return_value = finished_at.isoformat()
+                return {"status": "success"}
+
+            with patch.object(main, "perform_collection", side_effect=collect):
+                await main.scan_assignment_auto_group(group["id"])
+        scanned = public_group(self.database, group["id"])
+        self.assertEqual(scanned["last_scan_at"], finished_at.isoformat())
+        self.assertFalse(scan_due(scanned, finished_at + timedelta(seconds=59)))
+        self.assertTrue(scan_due(scanned, finished_at + timedelta(seconds=60)))
+
+    async def test_group_scan_records_conflicting_collection_and_backs_off(self):
+        group = self.group()
+        lock = asyncio.Lock()
+        async with lock:
+            with patch.dict(main._collection_locks, {self.account["id"]: lock}), patch.object(main, "dispatch_assignment_group_items", AsyncMock()):
+                scanned = await main.scan_assignment_auto_group(group["id"])
+        self.assertEqual(scanned["last_status"], "failed")
+        self.assertIn("该账号正在采集", scanned["last_error"])
+        self.assertEqual(self.database.list_collection_runs(self.account["id"]), [])
+        finished_at = datetime.fromisoformat(scanned["last_scan_at"])
+        self.assertFalse(scan_due(scanned, finished_at + timedelta(seconds=59)))
+
+    async def test_scheduled_groups_share_recent_exact_collection_and_manual_scan_refreshes(self):
+        group = self.group()
+        other = self.group(name="second group")
+        awaitable_collect = AsyncMock()
+
+        async def collect(database, account_id, year, *, run_id, **kwargs):
+            item = self.assignment("verified", {}, run_id=run_id)
+            return {"assignments": [item], "total_courses": 1, "processed_courses": 1,
+                    "failed_courses": 0, "errors": [], "fallback": False, "scope_complete": True}
+
+        awaitable_collect.side_effect = collect
+        adapter = SimpleNamespace(collect_assignments=awaitable_collect)
+        account_id = self.account["id"]
+        with (
+            patch.object(main, "current_academic_year", return_value=2026),
+            patch.object(main.platform_registry, "get", return_value=adapter),
+            patch.object(main, "dispatch_assignment_group_items", AsyncMock()),
+            patch.object(main, "record_assignment_auto_group_discovery", wraps=record_discovery) as discovery,
+        ):
+            self.assertEqual((await main.scan_assignment_auto_group(group["id"]))["last_status"], "completed")
+            run, = self.database.list_collection_runs(account_id)
+            stale = self.assignment("outside the verified scope", {})
+            self.assertEqual((await main.scan_assignment_auto_group(other["id"]))["last_status"], "completed")
+            self.assertEqual(self.database.list_collection_runs(account_id), [run])
+            discovered = discovery.call_args.args[2]
+            self.assertEqual([item["title"] for item in discovered], ["verified"])
+            self.assertNotIn(stale["id"], {item["id"] for item in discovered})
+            awaitable_collect.assert_awaited_once()
+
+            await main.scan_assignment_auto_group(other["id"], manual=True)
+            self.assertEqual(awaitable_collect.await_count, 2)
+            recent = self.database.list_collection_runs(account_id)[0]
+            expired = (datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat()
+            with self.database.connect() as connection:
+                connection.execute("UPDATE collection_runs SET finished_at=? WHERE id=?", (expired, recent["id"]))
+            await main.scan_assignment_auto_group(group["id"])
+            self.assertEqual(awaitable_collect.await_count, 3)
 
     async def test_first_complete_scan_baselines_and_new_direct_assignment_queues(self):
         group = self.group()
@@ -242,6 +313,30 @@ class AssignmentAutomationGroupTests(unittest.IsolatedAsyncioTestCase):
             "question_count": 1,
             "units": [{"unit_id": "q1", "question_no": 1, "kind": "single", "text": "选择", "options": [{"key": "A"}], "filled": False}],
         }))
+
+    def test_group_counts_follow_execution_and_manual_retry(self):
+        group = self.group()
+        assignment = self.direct_assignment('judgment-quiz')
+        record_discovery(self.database, group, [assignment], complete=True)
+        job = self.interrupted_job(assignment['id'], progress=94)
+        self.queue_item(group, assignment['id'], job['id'])
+
+        def counts():
+            view = public_group(self.database, group['id'])
+            return view['queued_count'], view['review_count'], view['failed_count']
+
+        self.assertEqual(counts(), (0, 0, 1))
+        retry = self.database.create_job(
+            self.account['id'], assignment['id'], True, True,
+            parent_job_id=job['id'], attempt=2,
+        )
+        self.assertEqual(counts(), (1, 0, 0))
+        self.database.transition_job(retry['id'], 'running')
+        self.database.transition_job(retry['id'], 'needs_intervention', submission_status='filled_pending_review')
+        self.assertEqual(counts(), (0, 1, 0))
+        self.database.transition_job(retry['id'], 'completed', submission_status='submitted_verified')
+        self.assertEqual(counts(), (0, 0, 0))
+        self.assertEqual(self.item_row(group, assignment['id'])['job_id'], job['id'])
 
     async def test_infrastructure_failure_is_requeued_automatically(self):
         group = self.group()

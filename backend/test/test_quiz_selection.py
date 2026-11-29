@@ -9,6 +9,61 @@ from app.services.assignments.readiness import assess_questions
 
 
 class QuizSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_radio_wrapper_and_boolean_span_are_one_choice(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, executable_path=str(chrome_executable()))
+            try:
+                page = await browser.new_page()
+                await page.set_content('''
+                <div class="questionLi" id="question61">
+                  <h3><span class="colorShallow">判断题</span>测试题</h3>
+                  <input type="hidden" id="answer61">
+                  <div class="stem_answer">
+                    <div role="radio" aria-label="A 正确" aria-checked="false">
+                      <span data="true" data-mumu-option="true">A</span> 正确
+                    </div>
+                    <div role="radio" aria-label="B 错误" aria-checked="false">
+                      <span data="false" data-mumu-option="false">B</span> 错误
+                    </div>
+                  </div>
+                </div>
+                <script>
+                window.clicks = 0;
+                const radios = [...document.querySelectorAll('[role=radio]')];
+                radios.forEach(radio => radio.onclick = () => {
+                  window.clicks++;
+                  radios.forEach(item => {
+                    item.setAttribute('aria-checked', String(item === radio));
+                    item.querySelector('span').classList.toggle('check_answer', item === radio);
+                  });
+                  document.querySelector('#answer61').value = radio.querySelector('span').getAttribute('data');
+                });
+                </script>''')
+
+                async def extract():
+                    unit = json.loads(await page.evaluate(EXTRACT_QUESTIONS_SCRIPT))['units'][0]
+                    self.assertEqual(unit['kind'], 'single')
+                    self.assertEqual([option['key'] for option in unit['options']], ['A', 'B'])
+                    self.assertEqual(await page.locator('[data-mumu-option]').count(), 2)
+
+                async def fill(key):
+                    payload = {'answers': [{'unit_id': 'q1', 'values': [key]}]}
+                    return json.loads(await page.evaluate(FILL_ANSWERS_SCRIPT, json.dumps(payload)))[0]
+
+                await extract()
+                result = await fill('A')
+                self.assertEqual((result['checked'], result['hidden_value']), (['A'], 'true'))
+                await extract()
+                self.assertEqual((await fill('A'))['checked'], ['A'])
+                self.assertEqual(await page.evaluate('window.clicks'), 1)
+                result = await fill('B')
+                self.assertEqual((result['checked'], result['hidden_value']), (['B'], 'false'))
+
+                await page.get_by_role('radio', name='A 正确').evaluate("radio => radio.onclick = null")
+                self.assertEqual((await fill('A'))['checked'], ['B'])
+            finally:
+                await browser.close()
+
     async def test_shared_choices_without_stem_wrapper_are_extracted_and_filled_idempotently(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True, executable_path=str(chrome_executable()))

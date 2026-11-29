@@ -4,6 +4,7 @@ import json
 import asyncio
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,11 +25,11 @@ class AssignmentCollectionCacheTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def assignment(self, work, *, account=None, year=2026, course='course', run=None):
+    def assignment(self, work, *, account=None, year=2026, course='course', class_id='class', run=None):
         account = account or self.account
         return self.db.upsert_assignment(account['id'], 'chaoxing', {
             'academicYear': year, 'semester': f'{year}-{year+1}-1', 'courseId': course,
-            'classId': 'class', 'workId': work, 'courseName': course, 'title': work,
+            'classId': class_id, 'workId': work, 'courseName': course, 'title': work,
             'status': 'unfinished', 'submittable': True, 'taskUrl': 'https://example.test/work',
             'assessment': {'policy_version': 2, 'execution_state': 'direct_fill', 'automation_supported': True},
         }, self.settings, run_id=run)
@@ -39,6 +40,32 @@ class AssignmentCollectionCacheTests(unittest.TestCase):
 
     def cached(self, account=None, year=None):
         return self.db.list_assignments(account_id=(account or self.account)['id'], academic_year=year, cached=True)
+
+    def test_reuse_requires_latest_complete_and_scope_matched_snapshot(self):
+        account_id = self.account['id']
+        self.db.update_account(account_id, status='ready')
+        other = self.db.create_account('other', 'chaoxing', self.settings)
+        self.db.update_account(other['id'], status='ready')
+        reusable = self.db.recent_complete_assignment_collection
+        first = self.db.create_collection_run(account_id, 2026)
+        self.assertIsNone(reusable(account_id, 2026, 300))
+        finished = self.db.finish_collection_run(first['id'], 'success', total_courses=2, processed_courses=2,
+            failed_courses=0, assignment_count=0, submittable_count=0, scope_complete=True)
+        self.assertEqual(reusable(account_id, 2026, 300), first['id'])
+        self.assertIsNone(reusable(account_id, 2025, 300))
+        self.assertIsNone(reusable(other['id'], 2026, 300))
+
+        reauthorized = datetime.fromisoformat(finished['finished_at']) + timedelta(seconds=1)
+        self.db.update_account(account_id, last_login_at=reauthorized.isoformat())
+        self.assertIsNone(reusable(account_id, 2026, 300))
+        self.db.update_account(account_id, last_login_at=None)
+
+        for status, complete, failed in [('success', False, 0), ('partial', True, 1), ('failed', True, 2)]:
+            with self.subTest(status=status):
+                run = self.db.create_collection_run(account_id, 2026)
+                self.db.finish_collection_run(run['id'], status, total_courses=2, processed_courses=2-failed,
+                    failed_courses=failed, assignment_count=0, submittable_count=0, scope_complete=complete)
+                self.assertIsNone(reusable(account_id, 2026, 300))
 
     def test_previous_collection_survives_running_failure_and_database_restart(self):
         first = self.db.create_collection_run(self.account['id'], 2026)
@@ -75,6 +102,26 @@ class AssignmentCollectionCacheTests(unittest.TestCase):
         self.db.finalize_assignment_snapshot(self.account['id'], 2026, second['id'], failed_course_ids={'two'})
         self.finish(second, 'partial', count=1, failed=1, errors=[{'course_id':'two', 'error':'offline'}])
         self.assertCountEqual([item['id'] for item in self.cached()], [updated, retained])
+
+    def test_fallback_cache_keeps_only_the_failed_class_snapshot_and_preserves_actual_years(self):
+        account_id = self.account['id']
+        first = self.db.create_collection_run(account_id, 2025)
+        self.assignment('old-passed', year=2025, class_id='passed', run=first['id'])
+        retained = self.assignment('old-failed', year=2025, class_id='failed', run=first['id'])
+        self.finish(first, count=2)
+        second = self.db.create_collection_run(account_id, 2026)
+        classes = [('course', 'passed'), ('course', 'failed'), ('course', 'unknown')]
+        years = self.db.seed_assignment_course_years(account_id, {2025, 0}, classes)
+        updated = self.assignment('new-passed', year=2025, class_id='passed', run=second['id'])
+        self.assignment('unconfirmed', year=2025, class_id='failed', run=second['id'])
+        unknown = self.assignment('new-unknown', year=0, class_id='unknown', run=second['id'])
+        self.db.finalize_assignment_classes(account_id, second['id'], classes, (), {('course', 'failed')})
+        self.db.finish_collection_run(second['id'], 'partial', total_courses=3, processed_courses=2,
+                                      failed_courses=1, assignment_count=2, submittable_count=2,
+                                      errors=[{'course_id': 'course', 'class_id': 'failed', 'error': 'offline'}],
+                                      cache_years=years)
+        self.assertCountEqual([(item['id'], item['academic_year']) for item in self.cached()],
+                              [(retained, 2025), (updated, 2025), (unknown, 0)])
 
     def test_accounts_years_and_inspection_results_remain_separate(self):
         other = self.db.create_account('fixture', 'chaoxing', self.settings)

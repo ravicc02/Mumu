@@ -39,3 +39,17 @@ third_party/
 # Local-only maintainer documentation
 /AGENTS.md
 /docs/
+
+# 私有层：仅保存在本地，不进入公开仓库
+/private/
+
+# 私有层同步到构建位置后的产物（apply 后工作区仍保持干净）
+/backend/hosted/
+/backend/app/hosted_bridge.py
+/backend/app/hosted_guard.py
+/backend/test/test_hosted_*.py
+/desktop/src/features/hosted/
+/desktop/electron/hosted-runtime.cjs
+/desktop/test/hosted-runtime.test.mjs
+/desktop/product.local.json
+/deploy/website/*.private.conf

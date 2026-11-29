@@ -6,6 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.config import Settings
@@ -366,29 +367,160 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("完成并提交", response.json()["detail"])
                 start.assert_not_called()
 
-    async def test_collection_excludes_authorization_preview_and_task_start(self):
+    async def test_collection_blocks_shared_profile_operations_but_allows_task_dispatch(self):
         import httpx
         from app import main
+        from app.services.learning.store import LearningStore
         with tempfile.TemporaryDirectory() as root:
             settings, db, account, job = fixture(root)
             db.transition_job(job["id"], "stopped")
+            learning_store = LearningStore(db)
+            learning_store.initialize()
+            course, = learning_store.upsert_courses(account["id"], [{
+                "courseId": "course", "classId": "class", "courseName": "Parallel test",
+                "url": "https://mooc1.chaoxing.com/mycourse/studentstudy",
+            }], 0)
             lock = asyncio.Lock()
-            await lock.acquire()
-            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), patch.object(main, "collection_lock", return_value=lock), patch.object(main, "start_job") as start:
+            collecting = asyncio.Event()
+            finish_collection = asyncio.Event()
+
+            async def collect(*args, **kwargs):
+                collecting.set()
+                await finish_collection.wait()
+                return {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                        "failed_courses": 0, "errors": []}
+
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            with (
+                patch.object(main, "database", db),
+                patch.object(main, "effective_settings", return_value=settings),
+                patch.dict(main._collection_locks, {account["id"]: lock}),
+                patch.object(main.platform_registry, "get", return_value=adapter),
+                patch.object(main, "start_job", side_effect=lambda *args: db.transition_job(args[-1], "running")) as start,
+                patch.object(main.learning_service, "_launch_run", side_effect=lambda run_id:
+                    learning_store.update(run_id, status="running")) as start_learning,
+            ):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
-                    for method, url, body in [
-                        ("GET", f"/api/accounts/{account['id']}/preview", None),
-                        ("POST", f"/api/accounts/{account['id']}/login", None),
-                        ("POST", f"/api/accounts/{account['id']}/collect", None),
-                        ("POST", "/api/jobs", {"assignment_id": job["assignment_id"]}),
-                        ("POST", f"/api/jobs/{job['id']}/retry", {}),
+                    collection = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect"))
+                    try:
+                        await asyncio.wait_for(collecting.wait(), 5)
+                        original_run, = db.list_collection_runs(account["id"])
+                        for method, url in [
+                            ("GET", f"/api/accounts/{account['id']}/preview"),
+                            ("POST", f"/api/accounts/{account['id']}/login"),
+                            ("POST", f"/api/accounts/{account['id']}/collect"),
+                            ("POST", f"/api/learning/accounts/{account['id']}/collect"),
+                        ]:
+                            with self.subTest(url=url):
+                                response = await client.request(method, url)
+                                self.assertEqual(response.status_code, 409, response.text)
+                                self.assertIn("采集", response.json()["detail"])
+                        started_jobs = []
+                        for url, payload in [
+                            ("/api/jobs", {"assignment_id": job["assignment_id"]}),
+                            (f"/api/jobs/{job['id']}/retry", {}),
+                        ]:
+                            response = await client.post(url, json=payload)
+                            self.assertEqual(response.status_code, 200, response.text)
+                            created = response.json()
+                            start.assert_called_with(db, main.event_hub, settings, created["id"])
+                            self.assertEqual(db.get_job(created["id"])["status"], "running")
+                            started_jobs.append(created["id"])
+                            if url == "/api/jobs":
+                                db.transition_job(created["id"], "stopped")
+                                db.release_resource_leases(created["id"])
+                        response = await client.post("/api/learning/runs", json={"course_id": course["id"]})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        run_id = response.json()["id"]
+                        await main.orchestrator.dispatch()
+                        start_learning.assert_called_once_with(run_id)
+                        self.assertEqual(learning_store.run(run_id)["status"], "running")
+                        self.assertEqual(db.get_job(started_jobs[-1])["status"], "running")
+                        self.assertEqual(db.list_collection_runs(account["id"]), [original_run])
+                        self.assertTrue(lock.locked())
+                    finally:
+                        finish_collection.set()
+                        result = await asyncio.wait_for(collection, 5)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(db.get_collection_run(original_run["id"])["status"], "success")
+                    self.assertEqual(learning_store.run(run_id)["status"], "running")
+                    self.assertEqual(db.get_job(started_jobs[-1])["status"], "running")
+                    adapter.collect_assignments.assert_awaited_once()
+
+    async def test_assignment_and_learning_collection_can_run_during_an_active_job(self):
+        import httpx
+        from app import main
+        from app.services.learning.store import LearningStore
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            LearningStore(db).initialize()
+            db.transition_job(job["id"], "running")
+            lock = asyncio.Lock()
+            report = {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                      "failed_courses": 0, "errors": []}
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(return_value=report))
+            browser = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), discover_courses=AsyncMock(
+                return_value=SimpleNamespace(courses=[], fallback=False, unavailable=[])))
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), patch.dict(main._collection_locks, {account["id"]: lock}), patch.object(main.platform_registry, "get", return_value=adapter), patch.object(main.learning_service, "browser_factory", return_value=browser):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    for url in [
+                        f"/api/accounts/{account['id']}/collect",
+                        f"/api/learning/accounts/{account['id']}/collect",
                     ]:
                         with self.subTest(url=url):
-                            response = await client.request(method, url, json=body)
-                            self.assertEqual(response.status_code, 409, response.text)
-                            self.assertIn("采集", response.json()["detail"])
-                start.assert_not_called()
-            lock.release()
+                            response = await client.post(url)
+                            self.assertEqual(response.status_code, 200, response.text)
+                adapter.collect_assignments.assert_awaited_once()
+                browser.discover_courses.assert_awaited_once()
+                browser.close.assert_awaited_once()
+                self.assertFalse(lock.locked())
+                self.assertEqual(db.get_job(job["id"])["status"], "running")
+
+    async def test_educoder_course_collection_runs_during_an_active_assignment(self):
+        import httpx
+        from app import main
+        from app.services.educoder import routes
+
+        with tempfile.TemporaryDirectory() as root:
+            settings = Settings(data_root=Path(root))
+            db = Database(settings)
+            db.initialize()
+            account = db.create_account("fixture", "educoder", settings)
+            account_id = account["id"]
+            db.update_account(account_id, status="ready")
+            assignment_id = db.upsert_assignment(account_id, "educoder", {
+                "courseId": "course", "classId": "class", "workId": "work", "title": "fixture",
+            }, settings)
+            job = db.create_job(account_id, assignment_id, False)
+            db.transition_job(job["id"], "running")
+            with patch.object(main, "database", db), patch.object(routes, "discover_courses", AsyncMock(return_value=[])) as discover:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    response = await client.post(f"/api/accounts/{account_id}/courses/collect")
+                    self.assertEqual(response.status_code, 200, response.text)
+                discover.assert_awaited_once_with(db, account_id)
+                self.assertEqual(db.get_job(job["id"])["status"], "running")
+
+    async def test_assignment_collection_restores_snapshot_in_its_own_browser(self):
+        from app.services.assignments import chaoxing
+        with tempfile.TemporaryDirectory() as root:
+            _, db, account, _ = fixture(root)
+            state = Path(account["storage_state_path"])
+            state.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+            page = object()
+            context = SimpleNamespace(new_page=AsyncMock(return_value=page), cookies=AsyncMock(return_value=[]))
+            browser = SimpleNamespace(new_context=AsyncMock(return_value=context), close=AsyncMock())
+            chromium = SimpleNamespace(launch=AsyncMock(return_value=browser), launch_persistent_context=AsyncMock())
+            playwright = AsyncMock()
+            playwright.__aenter__.return_value = SimpleNamespace(chromium=chromium)
+            fetch = AsyncMock(side_effect=RuntimeError("fixture collection failed"))
+            with patch.object(chaoxing, "async_playwright", return_value=playwright), patch.object(chaoxing, "chrome_executable", return_value="chrome.exe"), patch.object(chaoxing, "_fetch_course_list_html", fetch):
+                with self.assertRaisesRegex(RuntimeError, "fixture collection failed"):
+                    await chaoxing.collect_assignments(db, account["id"], 2026)
+                chromium.launch.assert_awaited_once_with(headless=True, executable_path="chrome.exe")
+                chromium.launch_persistent_context.assert_not_called()
+                browser.new_context.assert_awaited_once_with(storage_state=str(state), viewport={"width": 1440, "height": 1000})
+                browser.close.assert_awaited_once()
+                self.assertTrue(state.is_file())
 
     async def test_authorization_excludes_profile_preview_and_task_start(self):
         import httpx

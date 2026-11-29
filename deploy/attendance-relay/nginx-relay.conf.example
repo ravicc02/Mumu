@@ -1,16 +1,17 @@
+# 签到中继反向代理模板：把 relay.example.com 与证书路径替换为实际值。
 server {
     listen 80;
     listen [::]:80;
-    server_name xxt.raviportfolio.cc;
+    server_name relay.example.com;
 
     location ^~ /.well-known/acme-challenge/ {
-        root /var/www/raviportfolio/acme;
+        root /var/www/relay/acme;
         default_type text/plain;
         try_files $uri =404;
     }
 
     location / {
-        return 301 https://xxt.raviportfolio.cc$request_uri;
+        return 301 https://relay.example.com$request_uri;
     }
 }
 
@@ -18,10 +19,10 @@ server {
     listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;
-    server_name xxt.raviportfolio.cc;
+    server_name relay.example.com;
 
-    ssl_certificate /etc/letsencrypt/live/xxt.raviportfolio.cc/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/xxt.raviportfolio.cc/privkey.pem;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:MumuAttendanceTLS:10m;
     ssl_session_timeout 1d;

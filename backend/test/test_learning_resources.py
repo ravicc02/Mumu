@@ -147,6 +147,26 @@ class ResourceQueueTests(unittest.IsolatedAsyncioTestCase):
             await self.service.verify_catalog(run["id"], browser, JobControl())
         self.assertEqual(browser.verify_catalog.await_count, 1)
 
+    async def test_catalog_connection_reset_retries_and_hides_request_details_on_failure(self):
+        from playwright.async_api import Error as PlaywrightError
+        from app.services.tasks.runner import JobControl
+
+        run = self.service.store.create_run(self.course["id"])
+        browser = ResourceBrowser({})
+        reset = "APIRequestContext.get: read ECONNRESET\nCall log:\n  - GET https://example.test/catalog?session=fixture"
+        chapters = [{"chapterId": "one", "title": "one", "completed": True}]
+        browser.verify_catalog = AsyncMock(side_effect=[PlaywrightError(reset), chapters])
+
+        self.assertEqual(await self.service.verify_catalog(run["id"], browser, JobControl()), chapters)
+        self.assertEqual(browser.verify_catalog.await_count, 2)
+        self.assertEqual([event["kind"] for event in self.service.store.events(run["id"])], ["network_retry"])
+
+        browser.verify_catalog = AsyncMock(side_effect=PlaywrightError(reset))
+        with self.assertRaisesRegex(RuntimeError, "^读取平台进度时连接被重置，请稍后继续$") as failed:
+            await self.service.verify_catalog(run["id"], browser, JobControl())
+        self.assertIsInstance(failed.exception.__cause__, PlaywrightError)
+        self.assertEqual(browser.verify_catalog.await_count, 3)
+
     async def test_bad_card_does_not_block_video_on_the_next_card_of_the_same_chapter(self):
         class CardBrowser(ResourceBrowser):
             def __init__(self, account, **kwargs):

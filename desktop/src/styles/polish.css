@@ -108,17 +108,20 @@ body .settings-dialog-leave-to .application-settings-dialog { transform: transla
 
 /* ---- 设置表单：fieldset 默认边框、未定义的主按钮样式、控件宽度与单位位置 ---- */
 body .application-settings-dialog fieldset.settings-card-body { margin: 0; min-width: 0; border: 0; }
-body .application-settings-dialog .settings-number-wrap { position: relative; display: inline-flex; flex: none; }
-body .application-settings-dialog .settings-number-wrap[data-unit]::after {
-  content: attr(data-unit); position: absolute; top: 50%; right: 14px; transform: translateY(-50%);
-  color: var(--muted); font-size: 12px; pointer-events: none;
-}
+body .application-settings-dialog .settings-number-wrap { display: inline-flex; flex: none; align-items: center; gap: 8px; }
 body .application-settings-dialog .settings-number,
 body .application-settings-dialog .settings-select {
   width: 136px; min-width: 136px; height: var(--field-height); min-height: var(--field-height);
   border-radius: var(--radius-control);
 }
-body .application-settings-dialog .settings-number { padding: 0 44px 0 12px; -moz-appearance: textfield; appearance: textfield; }
+body .application-settings-dialog .settings-number-wrap[data-unit]::after {
+  content: attr(data-unit); min-width: 2.2em; color: var(--muted); font-size: var(--ds-text-sm);
+}
+/* 数字框：数字在框内水平居中，两侧留白相等；单位写在框外，不占框内空间。 */
+body .application-settings-dialog .settings-number {
+  width: 88px; min-width: 88px; padding: 0 8px; text-align: center;
+  -moz-appearance: textfield; appearance: textfield;
+}
 body .application-settings-dialog .settings-number::-webkit-inner-spin-button,
 body .application-settings-dialog .settings-number::-webkit-outer-spin-button { margin: 0; -webkit-appearance: none; }
 body .application-settings-dialog .settings-select { padding: 0 32px 0 12px; }

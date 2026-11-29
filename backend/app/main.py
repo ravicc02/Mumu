@@ -162,6 +162,7 @@ _scheduled_collection_tasks: dict[str, asyncio.Task] = {}
 _assignment_group_scan_tasks: dict[str, asyncio.Task] = {}
 # 单次采集的整体上限。超过后中止，避免浏览器通道卡住时占用账号与采集锁。
 COLLECTION_TIMEOUT_SECONDS = 600
+GROUP_COLLECTION_MAX_AGE_SECONDS = 300
 
 
 def collection_lock(account_id: str) -> asyncio.Lock:
@@ -207,11 +208,10 @@ async def schedule_due_collections() -> None:
             break
         if (not platform_spec(account["platform"])["assignments"]
                 or account["id"] in _scheduled_collection_tasks or account["status"] != "ready"
-                or not collection_due(account) or database.has_active_job(account["id"])
-                or learning_service.active(account["id"])
+                or not collection_due(account)
                 or collection_lock(account["id"]).locked()
                 or platform_login_in_progress(account["id"])
-                or await preview_manager.is_interactive(account["id"])):
+                or attendance_service.active(account["id"])):
             continue
         task = asyncio.create_task(collect_scheduled_account(account["id"]))
         _scheduled_collection_tasks[account["id"]] = task
@@ -349,6 +349,7 @@ async def run_memory_maintenance() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    pause_background = os.environ.get('MUMU_PAUSE_BACKGROUND') == '1'
     database.initialize()
     restore_request = settings.data_root / "pending-restore.json"
     if restore_request.exists():
@@ -382,25 +383,30 @@ async def lifespan(_: FastAPI):
             if configured_base and configured_base != OFFICIAL_RELAY_BASE_URL
             else RELAY_MODE_OFFICIAL
         )
-    official_secret = (
-        configured_secret
-        if relay_mode == RELAY_MODE_OFFICIAL
-        else (
-            str(settings.attendance_share_admin_secret or '').strip()
-            if str(settings.attendance_share_base_url or '').rstrip('/') == OFFICIAL_RELAY_BASE_URL
-            else ''
+    if os.environ.get('MUMU_HOSTED_MODE') == 'signed-in':
+        attendance_gateway.set_official_session(
+            os.environ.get('MUMU_HOSTED_USER', ''), os.environ.get('MUMU_HOSTED_TOKEN', ''),
         )
-    )
+    else:
+        attendance_gateway.set_official_session('', '')
+    if relay_mode == RELAY_MODE_OFFICIAL:
+        configured_secret = ''
+        if 'admin_secret' in relay_settings or relay_settings.get('base_url'):
+            database.set_setting('attendance_relay', {'mode': RELAY_MODE_OFFICIAL})
+    elif OFFICIAL_RELAY_BASE_URL and configured_base == OFFICIAL_RELAY_BASE_URL:
+        # 旧版允许将官方地址填入自定义配置。切换协议后清除这项旧配置。
+        relay_mode, configured_secret = RELAY_MODE_OFFICIAL, ''
+        database.set_setting('attendance_relay', {'mode': RELAY_MODE_OFFICIAL})
     await attendance_gateway.configure(
         OFFICIAL_RELAY_BASE_URL if relay_mode == RELAY_MODE_OFFICIAL else configured_base,
         configured_secret,
         mode=relay_mode,
-        official_admin_secret=official_secret,
     )
-    await attendance_service.start_background()
-    if attendance_service.store.has_live_shares() or attendance_service.store.has_live_qr_groups():
-        try: await attendance_gateway.ensure_started()
-        except ValueError: logger.warning('Attendance share gateway could not resume',exc_info=True)
+    if not pause_background:
+        await attendance_service.start_background()
+        if attendance_service.store.has_live_shares() or attendance_service.store.has_live_qr_groups():
+            try: await attendance_gateway.ensure_started()
+            except ValueError: logger.warning('Attendance share gateway could not resume',exc_info=True)
     database.diagnostics.prune()
     memory_preferences = load_preferences(database).system
     current_memory_service().prune(
@@ -412,33 +418,25 @@ async def lifespan(_: FastAPI):
         automatic_backup(settings.data_root, database)
     except Exception:
         logger.exception("启动自动备份失败")
-    scheduler_task = asyncio.create_task(run_collection_scheduler())
     health_monitor_task = asyncio.create_task(run_job_health_monitor())
     memory_maintenance_task = asyncio.create_task(run_memory_maintenance())
-    orchestrator_task = asyncio.create_task(orchestrator.run_forever())
-    weixin_channel_task = asyncio.create_task(weixin_channel.run())
-    orchestrator.wake()
-    from .services.accounts.identity import sync_legacy_chaoxing_identities
-    identity_sync_task = asyncio.create_task(sync_legacy_chaoxing_identities(database))
+    tasks = [health_monitor_task, memory_maintenance_task]
+    if not pause_background:
+        from .services.accounts.identity import sync_legacy_chaoxing_identities
+        tasks.extend(asyncio.create_task(worker) for worker in (
+            run_collection_scheduler(), orchestrator.run_forever(),
+            weixin_channel.run(), sync_legacy_chaoxing_identities(database),
+        ))
+        orchestrator.wake()
+    else:
+        logger.info('本次启动已暂停后台业务执行')
     logger.info("%s started", PRODUCT_NAME)
     try:
         yield
     finally:
-        scheduler_task.cancel()
-        health_monitor_task.cancel()
-        memory_maintenance_task.cancel()
-        orchestrator_task.cancel()
-        weixin_channel_task.cancel()
-        identity_sync_task.cancel()
-        await asyncio.gather(
-            scheduler_task,
-            health_monitor_task,
-            memory_maintenance_task,
-            orchestrator_task,
-            weixin_channel_task,
-            identity_sync_task,
-            return_exceptions=True,
-        )
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await orchestrator.shutdown()
         await shutdown_running_jobs(database, event_hub)
         await learning_service.shutdown()
@@ -456,7 +454,7 @@ app.include_router(attendance_router(attendance_service, attendance_gateway, lam
     database, activity['account_id'], task_id='attendance-'+activity['id'],
     target_url='https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/preSign?activeId='+activity['upstream_id']+'&courseId='+activity['course_id']+'&classId='+activity['class_id'])))
 from .services.educoder.routes import router as educoder_router
-app.include_router(educoder_router(lambda: database, lambda identifier: ensure_account_idle(identifier), collection_lock))
+app.include_router(educoder_router(lambda: database, lambda identifier: ensure_collection_available(identifier), collection_lock))
 install_request_diagnostics(app, lambda: database, lambda: effective_settings())
 app.add_middleware(
     CORSMiddleware,
@@ -465,6 +463,8 @@ app.add_middleware(
         "http://127.0.0.1:5175",
         "http://localhost:5174",
         "http://127.0.0.1:8877",
+        # 安装后的应用从 file:// 加载，Origin 为 null。
+        "null",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -784,16 +784,20 @@ def ensure_profile_available(account_id: str) -> None:
         raise HTTPException(409, "该账号正在采集，请等待采集结束")
 
 
-def ensure_account_idle(account_id: str) -> None:
+def ensure_collection_available(account_id: str) -> None:
     if attendance_service.active(account_id):
         raise HTTPException(409, '该账号正在采集或执行签到，请先在签到页面停止操作')
-    learning = learning_service.active(account_id)
-    if learning:
-        raise HTTPException(status_code=409, detail=f"该账号正在处理网课「{learning['course_name']}」，请先在网课页面停止任务")
     if platform_login_in_progress(account_id):
         raise HTTPException(status_code=409, detail="该账号正在授权，请先完成或关闭登录浏览器")
     if collection_lock(account_id).locked():
-        raise HTTPException(status_code=409, detail="该账号正在采集，请等待采集结束后操作浏览器")
+        raise HTTPException(status_code=409, detail="该账号正在采集，请等待采集结束")
+
+
+def ensure_account_idle(account_id: str) -> None:
+    ensure_collection_available(account_id)
+    learning = learning_service.active(account_id)
+    if learning:
+        raise HTTPException(status_code=409, detail=f"该账号正在处理网课「{learning['course_name']}」，请先在网课页面停止任务")
     if database.has_active_job(account_id):
         raise HTTPException(
             status_code=409,
@@ -1788,17 +1792,15 @@ async def collect_account(
     academic_year: int | None = None,
 ) -> dict[str, Any]:
     account = assignment_account(account_id)
-    ensure_account_idle(account_id)
-    if await preview_manager.is_interactive(account_id):
-        raise HTTPException(
-            status_code=409,
-            detail="该账号正在使用可操控浏览器，请关闭后再采集",
-        )
+    if academic_year is not None and academic_year != 0 and not 2000 <= academic_year <= 2100:
+        raise HTTPException(status_code=422, detail="开课年份无效")
     try:
         return await perform_collection(
             account_id,
-            0 if account["platform"] == "educoder" else academic_year or current_academic_year(),
+            0 if account["platform"] == "educoder" else current_academic_year() if academic_year is None else academic_year,
         )
+    except HTTPException:
+        raise
     except Exception as error:
         logger.exception("Assignment collection failed")
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -1830,7 +1832,7 @@ async def perform_collection(
     *,
     scheduled: bool = False,
 ) -> dict[str, Any]:
-    ensure_account_idle(account_id)
+    ensure_collection_available(account_id)
     async with collection_lock(account_id):
         return await _perform_collection_locked(account_id, academic_year, scheduled=scheduled)
 
@@ -1868,6 +1870,7 @@ async def _perform_collection_locked(account_id: str, academic_year: int, *, sch
         async with asyncio.timeout(COLLECTION_TIMEOUT_SECONDS):
             report = await platform_registry.get(account["platform"]).collect_assignments(
                 database, account_id, academic_year, run_id=run["id"], progress=update_progress,
+                **({"allow_fallback": not scheduled} if account["platform"] == "chaoxing" else {}),
             )
     except TimeoutError as error:
         message = (
@@ -1919,13 +1922,17 @@ async def _perform_collection_locked(account_id: str, academic_year: int, *, sch
         if item.get("status") == "unfinished" and item.get("submittable")
     )
     try:
-        database.finalize_assignment_snapshot(
-            account_id,
-            academic_year,
-            run["id"],
-            set(report.get("failed_course_ids") or []),
-            course_ids=report.get("scope_course_ids"),
-        )
+        failed_course_ids = set(report.get("failed_course_ids") or [])
+        if "selected_classes" in report:
+            failed_classes = {(item['course_id'], item['class_id']) for item in report['errors']}
+            database.finalize_assignment_classes(account_id, run["id"], report["selected_classes"],
+                report["unavailable_classes"], failed_classes)
+        if "selected_classes" not in report or (academic_year and not report.get("fallback")):
+            database.finalize_assignment_snapshot(account_id, academic_year, run["id"], failed_course_ids,
+                course_ids=report.get("scope_course_ids"))
+        cache_years = report.get("cache_years")
+        if cache_years is not None and not report.get("fallback"):
+            cache_years = cache_years | {academic_year}
         finished = database.finish_collection_run(
             run["id"],
             status,
@@ -1940,6 +1947,8 @@ async def _perform_collection_locked(account_id: str, academic_year: int, *, sch
                 else None
             ),
             errors=report["errors"],
+            cache_years=cache_years,
+            scope_complete=account["platform"] == "chaoxing" and report.get("scope_complete") is True,
         )
     except Exception as error:
         database.finish_collection_run(
@@ -1955,7 +1964,7 @@ async def _perform_collection_locked(account_id: str, academic_year: int, *, sch
         )
         raise
     verified_ids = {item.get("id") for item in assignments}
-    verified = [item for item in database.list_assignments(account_id, academic_year)
+    verified = [item for item in database.list_assignments(account_id)
                 if item["id"] in verified_ids]
     record_discovery(database, account_id, verified, scheduled=scheduled, complete=status == "success")
     try:
@@ -1976,6 +1985,7 @@ async def _perform_collection_locked(account_id: str, academic_year: int, *, sch
         "errors": report["errors"],
         "finished": finished,
         "notification": notification,
+        "fallback": bool(report.get("fallback")),
     }
     return result
 
@@ -2126,8 +2136,6 @@ def orchestration_guard(kind: str, row: dict[str, Any]) -> str | None:
         return "等待账号重新授权"
     if platform_login_in_progress(account["id"]):
         return "等待账号授权结束"
-    if collection_lock(account["id"]).locked():
-        return "等待采集结束"
     if kind == "assignment":
         if row.get("trigger") == "scheduled" and (
             not account.get("auto_execute_enabled")
@@ -2171,8 +2179,6 @@ async def enqueue_assignment(payload: CreateJobRequest, *, trigger="manual") -> 
         )
     if platform_login_in_progress(account["id"]):
         raise HTTPException(status_code=409, detail="当前账号仍在授权，请等待登录完成后执行")
-    if collection_lock(account["id"]).locked():
-        raise HTTPException(status_code=409, detail="当前账号正在采集，请等待采集结束后执行")
     if database.has_active_job_for_assignment(assignment["id"]):
         raise HTTPException(
             status_code=409,
@@ -2229,7 +2235,6 @@ async def dispatch_automatic_assignments() -> None:
         reason = ""
         if account["status"] != "ready": reason = "等待账号重新授权"
         elif not effective_settings().openai_api_key: reason = "等待配置模型"
-        elif collection_lock(account["id"]).locked(): reason = "等待采集结束"
         elif platform_login_in_progress(account["id"]): reason = "等待账号授权结束"
         elif slots <= 0: reason = "等待自动执行名额"
         if reason:
@@ -2298,8 +2303,6 @@ async def dispatch_assignment_group_items() -> None:
             reason = "等待账号重新授权"
         elif not effective_settings().openai_api_key:
             reason = "等待配置模型"
-        elif collection_lock(account["id"]).locked():
-            reason = "等待采集结束"
         elif platform_login_in_progress(account["id"]):
             reason = "等待账号授权结束"
         if reason:
@@ -2369,29 +2372,29 @@ async def scan_assignment_auto_group(identifier: str, *, manual: bool = False) -
         if account["status"] != "ready":
             errors.append(f"{account['name']} 尚未授权")
             continue
-        if database.has_active_job(account_id):
-            errors.append(f"{account['name']} 正在执行任务")
-            continue
-        if learning_service.active(account_id):
-            errors.append(f"{account['name']} 正在执行网课")
-            continue
-        if platform_login_in_progress(account_id):
-            errors.append(f"{account['name']} 正在授权")
-            continue
-        if await preview_manager.is_interactive(account_id):
-            errors.append(f"{account['name']} 正在使用实时浏览器")
-            continue
         try:
             academic_year = 0 if account["platform"] == "educoder" else current_academic_year()
-            result = await perform_collection(account_id, academic_year, scheduled=True)
+            scoped_run_id = None
+            if not manual and account["platform"] == "chaoxing":
+                ensure_collection_available(account_id)
+                scoped_run_id = database.recent_complete_assignment_collection(
+                    account_id, academic_year, GROUP_COLLECTION_MAX_AGE_SECONDS,
+                )
+            if not scoped_run_id:
+                result = await perform_collection(account_id, academic_year, scheduled=True)
+                if result.get("status") != "success":
+                    errors.append(f"{account['name']} 采集不完整")
+                elif account["platform"] == "chaoxing":
+                    scoped_run_id = result.get("run_id")
             accounts_checked += 1
-            if result.get("status") != "success":
-                errors.append(f"{account['name']} 采集不完整")
-            assignments.extend(database.list_assignments(
+            records = database.list_assignments(
                 account_id=account_id,
                 academic_year=academic_year,
                 submittable_only=False,
-            ))
+            )
+            assignments.extend(
+                item for item in records if not scoped_run_id or item.get("last_seen_run_id") == scoped_run_id
+            )
         except HTTPException as error:
             errors.append(f"{account['name']}：{error.detail}")
         except Exception as error:
@@ -2570,8 +2573,6 @@ async def retry_agent_job(job_id: str, payload: RetryJobRequest | None = None) -
         )
     if platform_login_in_progress(account["id"]):
         raise HTTPException(status_code=409, detail="当前账号仍在授权，请等待登录完成后重试")
-    if collection_lock(account["id"]).locked():
-        raise HTTPException(status_code=409, detail="当前账号正在采集，请等待采集结束后重试")
     if not original.get("assignment_submittable"):
         raise HTTPException(status_code=409, detail="该作业当前不能提交，请重新采集后核对")
     if not effective_settings().openai_api_key:
@@ -2719,10 +2720,9 @@ def ensure_learning_start(account_id: str) -> None:
     if account["status"] != "ready": raise RuntimeError("账号尚未授权，请先刷新 Cookie")
     if not platform_spec(account["platform"])["learning"]: raise RuntimeError("当前平台没有接入网课")
     if platform_login_in_progress(account_id): raise RuntimeError("该账号正在授权，请先完成登录")
-    if collection_lock(account_id).locked(): raise RuntimeError("该账号正在采集，请等待结束")
 
 
-app.include_router(learning_router(learning_service, ensure_account_idle, ensure_learning_start, collection_lock))
+app.include_router(learning_router(learning_service, ensure_collection_available, ensure_learning_start, collection_lock))
 
 
 @app.post("/api/notifications/test")

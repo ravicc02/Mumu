@@ -10,6 +10,7 @@ import time
 from typing import Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -486,6 +487,8 @@ def attendance_router(service, gateway, open_activity=None):
         payload.update({
             'mode':mode,
             'official':mode == RELAY_MODE_OFFICIAL,
+            'official_available':bool(OFFICIAL_RELAY_BASE_URL),
+            'official_configured':bool(OFFICIAL_RELAY_BASE_URL and getattr(gateway,'official_token','')),
         })
         payload.pop('admin_secret',None)
         return payload
@@ -493,70 +496,80 @@ def attendance_router(service, gateway, open_activity=None):
     def relay_values(payload: RelaySettingsRequest):
         saved = service.database_provider().get_setting('attendance_relay', {}) or {}
         saved_base = str(saved.get('base_url') or '').rstrip('/')
-        saved_mode = str(saved.get('mode') or '').strip().lower()
         current_mode = str(getattr(gateway,'mode','') or '').strip().lower()
         current_base = str(getattr(gateway,'base_url','') or '').rstrip('/')
         current_secret = str(getattr(gateway,'admin_secret','') or '').strip()
-        official_secret = str(getattr(gateway,'official_admin_secret','') or '').strip()
-        if not official_secret and (
-            saved_mode == RELAY_MODE_OFFICIAL
-            or (not saved_mode and saved_base == OFFICIAL_RELAY_BASE_URL)
-        ):
-            official_secret = str(saved.get('admin_secret') or '').strip()
-
         if payload.mode == RELAY_MODE_OFFICIAL:
-            secret = payload.admin_secret.strip() or official_secret
-            if not secret and current_mode == RELAY_MODE_OFFICIAL and current_base == OFFICIAL_RELAY_BASE_URL:
-                secret = current_secret
-            official_secret = secret or official_secret
-            return OFFICIAL_RELAY_BASE_URL,secret,RELAY_MODE_OFFICIAL,official_secret
+            if not OFFICIAL_RELAY_BASE_URL:
+                raise AttendanceError('当前版本未提供官方中继地址，请改用自定义中继服务')
+            if not getattr(gateway,'official_token',''):
+                raise AttendanceError('请登录 Mumu 后使用官方中继')
+            return OFFICIAL_RELAY_BASE_URL,'',RELAY_MODE_OFFICIAL
 
         base_url = payload.base_url.strip().rstrip('/')
         if not base_url:
             raise AttendanceError('请输入自定义中继服务地址')
+        if base_url == OFFICIAL_RELAY_BASE_URL:
+            raise AttendanceError('请选择官方中继服务')
         secret = payload.admin_secret.strip()
         if not secret and current_mode == RELAY_MODE_CUSTOM and current_base == base_url:
             secret = current_secret
-        if not secret and saved_base == base_url:
+        if not secret and saved_base == base_url and saved.get('mode') != RELAY_MODE_OFFICIAL:
             secret = str(saved.get('admin_secret') or '').strip()
-        return base_url,secret,RELAY_MODE_CUSTOM,official_secret
+        return base_url,secret,RELAY_MODE_CUSTOM
 
-    async def check_relay(base_url, admin_secret):
+    async def check_relay(base_url, admin_secret, mode):
         from .relay import RelayClient
         parsed = urlsplit(base_url)
-        if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.path not in {'','/'}:
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in {'','/'} or parsed.query or parsed.fragment):
             raise AttendanceError('签到服务地址必须是 HTTPS 域名')
-        if len(admin_secret) < 24:
+        if mode == RELAY_MODE_CUSTOM and len(admin_secret) < 24:
             raise AttendanceError('签到服务管理密钥长度不足')
-        client = RelayClient(base_url,admin_secret)
-        try: return await client.health()
+        client = (RelayClient(base_url, user_token=gateway.official_token) if mode == RELAY_MODE_OFFICIAL
+                  else RelayClient(base_url, admin_secret))
+        try:
+            return await client.health()
+        except httpx.HTTPError as error:
+            raise AttendanceError('无法连接签到中继，请检查网络后重试') from error
         finally: await client.close()
 
     @api.post('/relay/test')
     async def test_relay(payload: RelaySettingsRequest):
         try:
-            base_url,secret,_,_ = relay_values(payload)
-            return await check_relay(base_url,secret)
+            return await check_relay(*relay_values(payload))
         except AttendanceError as error: raise HTTPException(409,str(error)) from error
 
     @api.put('/relay')
     async def save_relay_settings(payload: RelaySettingsRequest):
         try:
-            base_url,secret,mode,official_secret = relay_values(payload)
-            health = await check_relay(base_url,secret)
-            existing_groups = service.store.live_qr_groups()
+            base_url,secret,mode = relay_values(payload)
+            current_mode = str(getattr(gateway,'mode','') or '').strip().lower()
+            current_base = str(getattr(gateway,'base_url','') or '').rstrip('/')
+            current_secret = str(getattr(gateway,'admin_secret','') or '').strip()
+            # 已是官方且地址与凭据未变：不重复写入，直接返回当前生效状态。
+            if (
+                mode == RELAY_MODE_OFFICIAL
+                and current_mode == RELAY_MODE_OFFICIAL
+                and current_base == base_url
+                and current_secret == secret
+            ):
+                return (gateway.settings() if hasattr(gateway,'settings') else {'configured':True})
+            health = await check_relay(base_url,secret,mode)
+            existing_groups = (gateway.live_groups() if hasattr(gateway, 'live_groups')
+                               else service.store.live_qr_groups())
             previous = getattr(gateway,'base_url','').rstrip('/')
             if existing_groups and previous != base_url:
                 raise AttendanceError('已有扫码链接绑定时不能直接切换服务域名，请先撤销现有链接')
-            service.database_provider().set_setting('attendance_relay',{
-                'mode':mode,'base_url':base_url,'admin_secret':secret,
-            })
+            saved = {'mode':mode}
+            if mode == RELAY_MODE_CUSTOM:
+                saved.update(base_url=base_url, admin_secret=secret)
+            service.database_provider().set_setting('attendance_relay',saved)
             if hasattr(gateway,'configure'):
                 await gateway.configure(
                     base_url,
                     secret,
                     mode=mode,
-                    official_admin_secret=official_secret,
                 )
             if hasattr(gateway,'ensure_started'): await gateway.ensure_started()
             return {**health,**(gateway.settings() if hasattr(gateway,'settings') else {})}

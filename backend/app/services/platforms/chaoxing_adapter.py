@@ -29,6 +29,8 @@ class ChaoxingAdapter(PlatformAdapter):
         academic_year: int,
         run_id: str | None = None,
         progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        *,
+        allow_fallback: bool = True,
     ) -> dict[str, Any]:
         return await chaoxing.collect_assignments(
             database,
@@ -36,6 +38,7 @@ class ChaoxingAdapter(PlatformAdapter):
             academic_year,
             run_id=run_id,
             progress=progress,
+            allow_fallback=allow_fallback,
         )
 
     async def refresh_session(

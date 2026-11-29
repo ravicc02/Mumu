@@ -23,7 +23,6 @@ from ..notifications.delivery import (
     enqueue_completion_notification,
     notification_preferences,
 )
-from ..runtime.preview import preview_manager
 from .browser import create_learning_browser
 from .quiz import quiz_signature, solve_learning_quiz
 from ...preferences import load_preferences
@@ -291,11 +290,15 @@ class LearningService:
         if not platform_spec(account["platform"])["academic_year_filter"]: year = 0
         async with _account_lock(account_id):
             browser = self.browser_factory(account, headless=True)
-            await preview_manager.invalidate(account_id)
             try:
                 await browser.open()
-                courses = await browser.discover_courses(year)
-                return self.store.upsert_courses(account_id, courses, year)
+                discovery = await browser.discover_courses(year)
+                if account['platform'] == 'chaoxing':
+                    courses = self.store.upsert_courses(account_id, discovery.courses, year,
+                        fallback=discovery.fallback, unavailable=discovery.unavailable)
+                    return {'courses': courses, 'count': len(courses), 'fallback': discovery.fallback}
+                courses = self.store.upsert_courses(account_id, discovery, year)
+                return {'courses': courses, 'count': len(courses), 'fallback': False}
             except RuntimeError as error:
                 if "登录" in str(error) or "Cookie" in str(error):
                     self._database().update_account(account_id, status="login_error", last_login_error=str(error)[:500])
@@ -535,8 +538,18 @@ class LearningService:
             except Exception as error:
                 if hasattr(browser, "ensure_connected"): browser.ensure_connected()
                 message = str(error)
-                transient = isinstance(error, TimeoutError) or bool(re.search(r"timeout|timed out|HTTP (?:408|429|5\d\d)|ERR_(?:CONNECTION|NETWORK|TIMED_OUT)|连接.*(?:失败|超时)", message, re.I))
-                if not transient or attempt == 2: raise
+                first_line = message.partition("\n")[0]
+                connection_reset = bool(re.search(r"\bECONNRESET\b", first_line))
+                transient = connection_reset or isinstance(error, TimeoutError) or bool(re.search(
+                    r"timeout|timed out|HTTP (?:408|429|5\d\d)|ERR_(?:CONNECTION|NETWORK|TIMED_OUT)|连接.*(?:失败|超时)",
+                    first_line, re.I,
+                ))
+                if not transient:
+                    raise
+                if attempt == 2:
+                    if connection_reset:
+                        raise RuntimeError("读取平台进度时连接被重置，请稍后继续") from error
+                    raise
                 await self.emit(identifier, "network_retry", f"平台进度读取暂时失败，正在重试（{attempt + 1}/2）", {"attempt": attempt + 1, "reason": message})
                 await control.run(lambda: asyncio.sleep(.5 * (attempt + 1)))
 
