@@ -23,7 +23,7 @@
     "build:linux": "vite build && npm run build:backend && electron-builder --linux AppImage deb --x64 --publish never"
   },
   "dependencies": {
-    "@lucide/vue": "^1.72.0",
+    "@lucide/vue": "^1.82.0",
     "cannon-es": "^0.20.0",
     "qrcode": "^1.5.4",
     "three": "^0.187.0",
