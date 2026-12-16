@@ -18,7 +18,7 @@ from app.services.assignments.quiz_adapter import QuizAnswer, QuizAnswerSheet
 
 
 def fixture(root):
-    settings = Settings(data_root=Path(root), openai_api_key="test-key", openai_model="test-model")
+    settings = Settings(data_root=Path(root), openai_base_url="https://example.test/v1", openai_api_key="test-key", openai_model="test-model")
     settings.ensure_directories()
     db = Database(settings)
     db.initialize()

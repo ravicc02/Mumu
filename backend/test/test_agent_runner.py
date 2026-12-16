@@ -897,7 +897,7 @@ class AgentRunnerTests(unittest.IsolatedAsyncioTestCase):
         ]
         for auto_submit, success, submitted, message, expected in cases:
             with self.subTest(expected=expected, auto_submit=auto_submit), tempfile.TemporaryDirectory() as root:
-                settings = Settings(data_root=Path(root), openai_api_key="test", openai_model="test-model")
+                settings = Settings(data_root=Path(root), openai_base_url="https://example.test/v1", openai_api_key="test", openai_model="test-model")
                 settings.ensure_directories()
                 database = Database(settings)
                 database.initialize()
