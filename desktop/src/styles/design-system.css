@@ -254,7 +254,7 @@ body .application-settings-dialog .detail-section { margin-bottom: 24px; border:
 body .application-settings-dialog .detail-section-head { padding: 20px 20px 0; }
 body .application-settings-dialog .detail-section-body { padding: 16px 20px 20px; }
 body .application-settings-dialog .model-priority-box { border: 0; background: transparent; }
-body .usage-query-panel { padding: var(--module-inset); border: 0; box-shadow: var(--ds-elevation-100); border-radius: var(--ds-radius-lg); background: var(--surface); }
+body .usage-query-panel { padding: var(--module-inset); border: 1px solid var(--line); box-shadow: var(--ds-elevation-100); border-radius: var(--ds-radius-lg); background: var(--surface); }
 body #model-stats-panel .usage-tabs { margin-bottom: 20px; background: transparent; border: 0; padding: 0; border-radius: 0; gap: 4px; }
 body .usage-query-panel .usage-table-wrap { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
 body .usage-query-panel h4 { margin: 24px 0 12px; }
@@ -288,6 +288,51 @@ body select:focus, body textarea:focus { border-color: var(--ds-selected-border)
 
 /* 鼠标操作不显示焦点框；键盘操作保留。常驻内描边不是焦点框，不被清除。 */
 :root[data-pointer-focus] :focus:not([data-ds-inset-outline="true"]) { outline: none; outline-color: transparent; }
+
+/* 搜索框的边界和焦点属于整个控件，清空后保持输入位置。 */
+body .search-field > input:not([type]):is(:focus, :hover):not(:disabled) { box-shadow: none; }
+body .search-field > svg { flex: none; }
+body .search-field > .icon-button { width: 24px; height: 24px; }
+body .search-field { min-width: 0; }
+.side-nav { overflow-y: auto; }
+.side-nav .nav-item { flex-shrink: 0; }
+.side-nav .sidebar-profile { height: auto; gap: 4px; border-radius: var(--radius-card); color: var(--muted); }
+.sync-warning, .hidden-selection, .dashboard-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sync-warning { padding: 8px 16px; background: var(--orange-soft); color: var(--orange); }
+.sync-warning > span { flex: 1; min-width: 10ch; overflow-wrap: anywhere; }
+.sync-warning .text-button, .selection-toolbar .text-button { display: inline-flex; align-items: center; gap: 6px; }
+.assignment-board .sync-warning { margin-top: 16px; border-radius: var(--radius-control); }
+.app-feedback .notice-line { position: fixed; z-index: var(--ds-z-floating); bottom: 20px; left: 50%; translate: -50% 0; max-width: min(560px, 70vw); max-height: 25vh; overflow: auto; border-radius: var(--ds-radius-md); background: var(--surface); box-shadow: var(--ds-elevation-300); color: var(--ink); }
+.app-feedback .notice-line > svg { flex: none; color: var(--accent); }
+body .town-panel:has(.town-panel-empty) { display: flex; }
+body .town-panel-empty { flex: 1; flex-direction: column; background: var(--surface); border-radius: var(--ds-radius-lg); padding: 24px; text-align: center; }
+.town-panel-empty h3 { font-size: var(--ds-text-xl); color: var(--ink); }
+.town-match-count { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+body .town-panel-task > span { display: grid; grid-template-columns: minmax(0,1fr); }
+body .town-panel-task .town-task-detail { color: var(--muted); }
+body .assignment-board { container-type: inline-size; scroll-padding-block: 86px 24px; }
+body .selection-toolbar { flex-wrap: wrap; position: sticky; top: 0; z-index: var(--ds-z-raised); }
+body .selection-toolbar:has(.hidden-selection) { border-color: var(--orange); }
+.hidden-selection { color: var(--orange); }
+.assignment-board .filters .semester-filter { display: inline-flex; gap: 6px; align-items: center; }
+.assignment-board .semester-filter > span { display: inline; }
+.assignment-board .board-account-name, .course-heading h3, .batch-failures p { overflow-wrap: anywhere; }
+.course-heading > span { white-space: normal; overflow-wrap: anywhere; }
+@container (min-width: 800px) {
+  .assignment-board .assignment-tools { grid-template-columns: minmax(180px,1fr) auto; align-items: center; }
+  .assignment-board .assignment-filter-row { gap: 16px; }
+}
+@container (max-width: 540px) {
+  .assignment-board .assignment-heading-line, .assignment-board .assignment-heading-tools, .assignment-board .assignment-filter-row { flex-wrap: wrap; gap: 8px; }
+  .assignment-board .assignment-row { grid-template-columns: auto minmax(0,1fr); gap: 8px; }
+  .assignment-board .assignment-actions { grid-column: 1 / -1; justify-content: flex-end; }
+  .assignment-board .selection-toolbar { position: static; }
+}
+@media (max-height: 760px) {
+  body .assignment-board .board-heading { gap: 12px; padding-bottom: 16px; }
+  body .course-group, body .selection-toolbar { margin-top: 12px; }
+  body .side-nav-footer { gap: 6px; padding-block: 4px; }
+}
 
 /* 矩形控件使用连续曲率；浏览器不支持时退化为普通圆角。 */
 @supports (corner-shape: superellipse(1.5)) {

@@ -13,8 +13,11 @@ export function loadAppearance(storage = globalThis.localStorage) {
   }
 }
 
-export function saveAppearance(value, storage = globalThis.localStorage) {
-  try { storage.setItem(APPEARANCE_KEY, JSON.stringify(value)); } catch { /* 偏好只在当前窗口生效。 */ }
+export function saveAppearance(value, storage) {
+  try {
+    (storage ?? globalThis.localStorage).setItem(APPEARANCE_KEY, JSON.stringify(value));
+    return true;
+  } catch { return false; }
 }
 
 export function resolveTheme(theme, prefersDark) {

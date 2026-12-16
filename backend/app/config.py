@@ -21,9 +21,24 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("mumu.config")
 
 
+def official_edition() -> bool:
+    """官方版安装包的运行标记。
+
+    Electron 仅在「已打包 + 托管私有层就绪」时注入 ``MUMU_EDITION=official``。
+    开源版与开发预览（含 5175 托管预览）不设置，继续按开发者自己的环境/.env
+    配置模型。官方版不得继承开发机的模型地址或密钥。
+    """
+    return os.environ.get("MUMU_EDITION", "").strip().lower() == "official"
+
+
+# 官方版不读取随包/本机 .env 中的模型凭据，避免复用开发配置。
+_ENV_FILE_SKIP_IN_OFFICIAL = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_FALLBACK_MODEL")
+
+
 def load_env_file(path: Path) -> None:
     if not path.exists():
         return
+    skip = _ENV_FILE_SKIP_IN_OFFICIAL if official_edition() else ()
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -31,6 +46,8 @@ def load_env_file(path: Path) -> None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip().strip("\"'")
+        if key in skip:
+            continue
         if key and key not in os.environ:
             os.environ[key] = value
 
@@ -331,10 +348,21 @@ class Settings:
     data_root: Path = field(default_factory=default_data_root)
     host: str = os.getenv("MUMU_HOST") or os.getenv("ANSWER_STUDIO_HOST", "127.0.0.1")
     port: int = int(os.getenv("MUMU_PORT") or os.getenv("ANSWER_STUDIO_PORT", "8877"))
-    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
-    openai_fallback_model: str = os.getenv("OPENAI_FALLBACK_MODEL", "")
+    # 默认值刻意留空：干净安装不得凭空出现一条供应商/地址/模型。开发者如确需用
+    # 环境变量或 .env 提供模型，可自行通过 OPENAI_* 显式配置；官方版（MUMU_EDITION
+    # =official）不读取这些值，必须由用户在应用内自行添加。
+    openai_base_url: str = field(
+        default_factory=lambda: "" if official_edition() else os.getenv("OPENAI_BASE_URL", "")
+    )
+    openai_api_key: str = field(
+        default_factory=lambda: "" if official_edition() else os.getenv("OPENAI_API_KEY", "")
+    )
+    openai_model: str = field(
+        default_factory=lambda: "" if official_edition() else os.getenv("OPENAI_MODEL", "")
+    )
+    openai_fallback_model: str = field(
+        default_factory=lambda: "" if official_edition() else os.getenv("OPENAI_FALLBACK_MODEL", "")
+    )
     reasoning_effort: str = os.getenv("AI_REASONING_EFFORT", "high")
     agent_max_steps: int = 100
     webhook_url: str = os.getenv("MUMU_WEBHOOK_URL") or os.getenv("ANSWER_STUDIO_WEBHOOK_URL", "")

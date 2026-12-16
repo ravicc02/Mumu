@@ -367,9 +367,10 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("完成并提交", response.json()["detail"])
                 start.assert_not_called()
 
-    async def test_collection_blocks_shared_profile_operations_but_allows_task_dispatch(self):
+    async def test_assignment_collection_blocks_only_its_own_kind_while_learning_and_execution_run(self):
         import httpx
         from app import main
+        from app.services.accounts import concurrency
         from app.services.learning.store import LearningStore
         with tempfile.TemporaryDirectory() as root:
             settings, db, account, job = fixture(root)
@@ -380,7 +381,6 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 "courseId": "course", "classId": "class", "courseName": "Parallel test",
                 "url": "https://mooc1.chaoxing.com/mycourse/studentstudy",
             }], 0)
-            lock = asyncio.Lock()
             collecting = asyncio.Event()
             finish_collection = asyncio.Event()
 
@@ -391,11 +391,17 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                         "failed_courses": 0, "errors": []}
 
             adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            discovery = SimpleNamespace(courses=[], fallback=False, unavailable=[])
+            learning_browser = SimpleNamespace(
+                open=AsyncMock(), close=AsyncMock(),
+                discover_courses=AsyncMock(return_value=discovery),
+            )
             with (
                 patch.object(main, "database", db),
                 patch.object(main, "effective_settings", return_value=settings),
-                patch.dict(main._collection_locks, {account["id"]: lock}),
                 patch.object(main.platform_registry, "get", return_value=adapter),
+                patch.object(main.learning_service, "browser_factory", return_value=learning_browser),
+                patch.object(main.preview_manager, "screenshot", AsyncMock(return_value={"image": "test"})),
                 patch.object(main, "start_job", side_effect=lambda *args: db.transition_job(args[-1], "running")) as start,
                 patch.object(main.learning_service, "_launch_run", side_effect=lambda run_id:
                     learning_store.update(run_id, status="running")) as start_learning,
@@ -405,16 +411,23 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(collecting.wait(), 5)
                         original_run, = db.list_collection_runs(account["id"])
-                        for method, url in [
-                            ("GET", f"/api/accounts/{account['id']}/preview"),
-                            ("POST", f"/api/accounts/{account['id']}/login"),
-                            ("POST", f"/api/accounts/{account['id']}/collect"),
-                            ("POST", f"/api/learning/accounts/{account['id']}/collect"),
-                        ]:
-                            with self.subTest(url=url):
-                                response = await client.request(method, url)
-                                self.assertEqual(response.status_code, 409, response.text)
-                                self.assertIn("采集", response.json()["detail"])
+                        # 账号预览/交互浏览器属原先受保护的范围，采集进行中仍返回 409（本次未放宽）。
+                        preview = await client.get(f"/api/accounts/{account['id']}/preview")
+                        self.assertEqual(preview.status_code, 409, preview.text)
+                        # 账号级操作（登录、删除、数据维护）仍被同一账号的采集挡住。
+                        login = await client.post(f"/api/accounts/{account['id']}/login")
+                        self.assertEqual(login.status_code, 409, login.text)
+                        self.assertIn("采集", login.json()["detail"])
+                        # 同类采集重复会被拒绝。
+                        duplicate = await client.post(f"/api/accounts/{account['id']}/collect")
+                        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+                        self.assertIn("采集", duplicate.json()["detail"])
+                        # 跨业务采集（网课）与作业采集并行，不再互相 409。
+                        learning_collect = await client.post(f"/api/learning/accounts/{account['id']}/collect")
+                        self.assertEqual(learning_collect.status_code, 200, learning_collect.text)
+                        learning_browser.discover_courses.assert_awaited_once()
+                        learning_browser.close.assert_awaited_once()
+                        # 采集期间执行仍可入队并启动：执行入队从不检查采集锁（作业/网课执行各自开独立任务浏览器、走全局名额）。
                         started_jobs = []
                         for url, payload in [
                             ("/api/jobs", {"assignment_id": job["assignment_id"]}),
@@ -437,7 +450,10 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(learning_store.run(run_id)["status"], "running")
                         self.assertEqual(db.get_job(started_jobs[-1])["status"], "running")
                         self.assertEqual(db.list_collection_runs(account["id"]), [original_run])
-                        self.assertTrue(lock.locked())
+                        self.assertTrue(concurrency.collection_busy(
+                            concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"]))
+                        self.assertFalse(concurrency.collection_busy(
+                            concurrency.KIND_LEARNING_COLLECTION, account["id"]))
                     finally:
                         finish_collection.set()
                         result = await asyncio.wait_for(collection, 5)
@@ -455,13 +471,12 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
             settings, db, account, job = fixture(root)
             LearningStore(db).initialize()
             db.transition_job(job["id"], "running")
-            lock = asyncio.Lock()
             report = {"assignments": [], "total_courses": 0, "processed_courses": 0,
                       "failed_courses": 0, "errors": []}
             adapter = SimpleNamespace(collect_assignments=AsyncMock(return_value=report))
             browser = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), discover_courses=AsyncMock(
                 return_value=SimpleNamespace(courses=[], fallback=False, unavailable=[])))
-            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), patch.dict(main._collection_locks, {account["id"]: lock}), patch.object(main.platform_registry, "get", return_value=adapter), patch.object(main.learning_service, "browser_factory", return_value=browser):
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), patch.object(main.platform_registry, "get", return_value=adapter), patch.object(main.learning_service, "browser_factory", return_value=browser):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
                     for url in [
                         f"/api/accounts/{account['id']}/collect",
@@ -473,8 +488,208 @@ class ApiWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 adapter.collect_assignments.assert_awaited_once()
                 browser.discover_courses.assert_awaited_once()
                 browser.close.assert_awaited_once()
-                self.assertFalse(lock.locked())
                 self.assertEqual(db.get_job(job["id"])["status"], "running")
+
+    async def test_same_account_assignment_and_learning_collections_run_concurrently(self):
+        # 核心回归：同一学习通账号的作业采集与网课采集并行进行时都不报 409，
+        # 各自走自己的采集锁与浏览器，互不接管；作业采集不占用账号预览浏览器。
+        import httpx
+        from app import main
+        from app.services.accounts import concurrency
+        from app.services.learning.store import LearningStore
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            db.transition_job(job["id"], "stopped")
+            LearningStore(db).initialize()
+            assignment_started = asyncio.Event()
+            release_assignment = asyncio.Event()
+            learning_started = asyncio.Event()
+            release_learning = asyncio.Event()
+
+            async def collect(*args, **kwargs):
+                assignment_started.set()
+                await release_assignment.wait()
+                return {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                        "failed_courses": 0, "errors": []}
+
+            async def discover(year):
+                learning_started.set()
+                await release_learning.wait()
+                return SimpleNamespace(courses=[], fallback=False, unavailable=[])
+
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            browser = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), discover_courses=AsyncMock(side_effect=discover))
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), \
+                    patch.object(main.platform_registry, "get", return_value=adapter), \
+                    patch.object(main.learning_service, "browser_factory", return_value=browser):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    assignment_task = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(assignment_started.wait(), 5)
+                    # 作业采集进行中，网课采集应能开始，而不是 409。
+                    learning_task = asyncio.create_task(client.post(f"/api/learning/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(learning_started.wait(), 5)
+                    self.assertTrue(concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"]))
+                    self.assertTrue(concurrency.collection_busy(concurrency.KIND_LEARNING_COLLECTION, account["id"]))
+                    release_learning.set()
+                    release_assignment.set()
+                    learning_response = await asyncio.wait_for(learning_task, 5)
+                    assignment_response = await asyncio.wait_for(assignment_task, 5)
+                    self.assertEqual(learning_response.status_code, 200, learning_response.text)
+                    self.assertEqual(assignment_response.status_code, 200, assignment_response.text)
+                adapter.collect_assignments.assert_awaited_once()
+                browser.discover_courses.assert_awaited_once()
+                self.assertFalse(concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"]))
+                self.assertFalse(concurrency.collection_busy(concurrency.KIND_LEARNING_COLLECTION, account["id"]))
+
+    async def test_same_kind_assignment_collection_stays_deduplicated(self):
+        # 同类采集仍受保护：第二个同账号作业采集在第一个进行中返回 409。
+        import httpx
+        from app import main
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            db.transition_job(job["id"], "stopped")
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def collect(*args, **kwargs):
+                started.set()
+                await release.wait()
+                return {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                        "failed_courses": 0, "errors": []}
+
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), \
+                    patch.object(main.platform_registry, "get", return_value=adapter):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    first = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(started.wait(), 5)
+                    second = await client.post(f"/api/accounts/{account['id']}/collect")
+                    self.assertEqual(second.status_code, 409, second.text)
+                    self.assertIn("采集", second.json()["detail"])
+                    release.set()
+                    first_response = await asyncio.wait_for(first, 5)
+                    self.assertEqual(first_response.status_code, 200, first_response.text)
+                adapter.collect_assignments.assert_awaited_once()
+
+    async def test_learning_then_assignment_collection_runs_concurrently(self):
+        # 反向顺序：先启动网课采集，再启动作业采集也应并行成功（不是只覆盖作业先发的情形）。
+        import httpx
+        from app import main
+        from app.services.accounts import concurrency
+        from app.services.learning.store import LearningStore
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            db.transition_job(job["id"], "stopped")
+            LearningStore(db).initialize()
+            learning_started, release_learning = asyncio.Event(), asyncio.Event()
+            assignment_started, release_assignment = asyncio.Event(), asyncio.Event()
+
+            async def discover(year):
+                learning_started.set()
+                await release_learning.wait()
+                return SimpleNamespace(courses=[], fallback=False, unavailable=[])
+
+            async def collect(*args, **kwargs):
+                assignment_started.set()
+                await release_assignment.wait()
+                return {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                        "failed_courses": 0, "errors": []}
+
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            browser = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), discover_courses=AsyncMock(side_effect=discover))
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), \
+                    patch.object(main.platform_registry, "get", return_value=adapter), \
+                    patch.object(main.learning_service, "browser_factory", return_value=browser):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    learning_task = asyncio.create_task(client.post(f"/api/learning/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(learning_started.wait(), 5)
+                    assignment_task = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(assignment_started.wait(), 5)
+                    self.assertTrue(concurrency.collection_busy(concurrency.KIND_LEARNING_COLLECTION, account["id"]))
+                    self.assertTrue(concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"]))
+                    release_assignment.set()
+                    release_learning.set()
+                    self.assertEqual((await asyncio.wait_for(assignment_task, 5)).status_code, 200)
+                    self.assertEqual((await asyncio.wait_for(learning_task, 5)).status_code, 200)
+                adapter.collect_assignments.assert_awaited_once()
+                browser.discover_courses.assert_awaited_once()
+
+    async def test_learning_collection_stays_deduplicated_and_independent_from_assignment_kind(self):
+        # 同类防重（重复网课采集 409）与跨账号/跨类型不误伤：网课采集进行中，同账号的作业采集可并行、同账号的重复网课采集仍 409。
+        import httpx
+        from app import main
+        from app.services.accounts import concurrency
+        from app.services.learning.store import LearningStore
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            db.transition_job(job["id"], "stopped")
+            LearningStore(db).initialize()
+            learning_started, release_learning = asyncio.Event(), asyncio.Event()
+            assignment_started, release_assignment = asyncio.Event(), asyncio.Event()
+
+            async def discover(year):
+                learning_started.set()
+                await release_learning.wait()
+                return SimpleNamespace(courses=[], fallback=False, unavailable=[])
+
+            async def collect(*args, **kwargs):
+                assignment_started.set()
+                await release_assignment.wait()
+                return {"assignments": [], "total_courses": 0, "processed_courses": 0,
+                        "failed_courses": 0, "errors": []}
+
+            adapter = SimpleNamespace(collect_assignments=AsyncMock(side_effect=collect))
+            browser = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), discover_courses=AsyncMock(side_effect=discover))
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), \
+                    patch.object(main.platform_registry, "get", return_value=adapter), \
+                    patch.object(main.learning_service, "browser_factory", return_value=browser):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    learning_task = asyncio.create_task(client.post(f"/api/learning/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(learning_started.wait(), 5)
+                    duplicate = await client.post(f"/api/learning/accounts/{account['id']}/collect")
+                    self.assertEqual(duplicate.status_code, 409, duplicate.text)
+                    self.assertIn("采集", duplicate.json()["detail"])
+                    assignment_task = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect"))
+                    await asyncio.wait_for(assignment_started.wait(), 5)
+                    release_assignment.set()
+                    release_learning.set()
+                    self.assertEqual((await asyncio.wait_for(assignment_task, 5)).status_code, 200)
+                    self.assertEqual((await asyncio.wait_for(learning_task, 5)).status_code, 200)
+                adapter.collect_assignments.assert_awaited_once()
+                browser.discover_courses.assert_awaited_once()
+
+    async def test_assignment_collection_does_not_block_another_account(self):
+        # 跨账号独立：A 账号作业采集进行中，B 账号作业采集不受影响，可并行完成。
+        import httpx
+        from app import main
+        from app.services.accounts import concurrency
+        with tempfile.TemporaryDirectory() as root:
+            settings, db, account, job = fixture(root)
+            db.transition_job(job["id"], "stopped")
+            other = db.create_account("second", "chaoxing", settings)
+            db.update_account(other["id"], status="ready")
+            started = {identifier: asyncio.Event() for identifier in (account["id"], other["id"])}
+            release = {identifier: asyncio.Event() for identifier in (account["id"], other["id"])}
+
+            async def collect(database, account_id, year, **kwargs):
+                started[account_id].set()
+                await release[account_id].wait()
+                return {"assignments": [], "total_courses": 1, "processed_courses": 1,
+                        "failed_courses": 0, "failed_course_ids": [], "errors": []}
+
+            adapter = SimpleNamespace(collect_assignments=collect)
+            with patch.object(main, "database", db), patch.object(main, "effective_settings", return_value=settings), \
+                    patch.object(main.platform_registry, "get", return_value=adapter):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://workflow.test") as client:
+                    first = asyncio.create_task(client.post(f"/api/accounts/{account['id']}/collect?academic_year=2026"))
+                    await asyncio.wait_for(started[account["id"]].wait(), 5)
+                    self.assertTrue(concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"]))
+                    self.assertFalse(concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, other["id"]))
+                    second = asyncio.create_task(client.post(f"/api/accounts/{other['id']}/collect?academic_year=2026"))
+                    await asyncio.wait_for(started[other["id"]].wait(), 5)
+                    release[account["id"]].set()
+                    release[other["id"]].set()
+                    self.assertEqual((await asyncio.wait_for(first, 5)).status_code, 200)
+                    self.assertEqual((await asyncio.wait_for(second, 5)).status_code, 200)
 
     async def test_educoder_course_collection_runs_during_an_active_assignment(self):
         import httpx

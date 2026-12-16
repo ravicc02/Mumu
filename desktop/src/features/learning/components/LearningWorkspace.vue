@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { BookOpen, CheckCheck, CircleAlert, ExternalLink, Image, LoaderCircle, Maximize2, MonitorOff, Pause, Play, RefreshCw, RotateCcw, Search, Square, Plus, X } from "@lucide/vue";
+import { BookOpen, CheckCheck, CircleAlert, ExternalLink, Image, LoaderCircle, Maximize2, MonitorOff, Pause, Play, RefreshCw, RotateCcw, Eye, Square, Plus, X } from "@lucide/vue";
+import SearchField from "../../../shared/controls/SearchField.vue";
 import { api } from "../../../app/api.js";
 import { mergeJobState, reconcileEvents } from "../../tasks/lib/state.js";
 import PlatformLogo from "../../platforms/components/PlatformLogo.vue";
@@ -19,6 +20,8 @@ const year = ref(currentYear);
 const addCourseOpen = ref(false), addingCourse = ref(false), courseForm = ref({name:"",url:""}), addError = ref("");
 const query = ref("");
 const courses = ref([]);
+const loadingCourses = ref(false), courseError = ref("");
+let courseRequest = 0;
 const runs = ref([]);
 const selectedCourse = ref("");
 const selectedRun = ref("");
@@ -38,21 +41,41 @@ const yearFilter = computed(() => Boolean(platformById[account.value?.platform]?
 const scopeYear = computed(() => yearFilter.value ? year.value : 0);
 const course = computed(() => recordsForAccount(courses.value, account.value?.id).find(item => item.id === selectedCourse.value));
 const run = computed(() => recordsForAccount(runs.value, account.value?.id).find(item => item.id === selectedRun.value));
-const filtered = computed(() => recordsForAccount(courses.value, account.value?.id).filter(item => item.name.toLowerCase().includes(query.value.toLowerCase())));
+const filtered = computed(() => recordsForAccount(courses.value, account.value?.id).filter(item => String(item.name || "").toLowerCase().includes(query.value.trim().toLowerCase())));
 const sections = computed(() => learningScreenshotSections(artifacts.value, api.learningArtifactUrl));
 const statusLabel = status => ({ queued: "排队中", running: "运行中", paused: "已暂停", awaiting_user: "待人工处理", stopping: "停止中", stopped: "已停止", interrupted: "中断", incomplete: "未完成", completed: "已完成" })[status] || "未执行";
 const clock = seconds => `${Math.floor((seconds || 0) / 60)}:${String(Math.floor((seconds || 0) % 60)).padStart(2, "0")}`;
 const latest = id => runs.value.find(item => item.course_id === id);
+const viewing = item => active.has(latest(item.id)?.status);
+const courseAction = item => viewing(item) ? "查看任务" : "执行课程";
 const duplicateName = item => courses.value.filter(other => other.name === item.name).length > 1;
 const logMessage = event => conciseMessage(event.message, { kind: event.kind });
 
 async function loadCourses(token = generation) {
   const accountId = props.accountId;
   if (!account.value) return;
-  const result = await api.learningCourses(accountId, scopeYear.value);
+  const request = ++courseRequest;
+  loadingCourses.value = true;
+  courseError.value = "";
+  let result;
+  try {
+    result = await api.learningCourses(accountId, scopeYear.value);
+    if (!Array.isArray(result)) throw new Error("课程数据异常，请重新加载。");
+  } catch (cause) {
+    if (request === courseRequest && token === generation && !disposed) courseError.value = conciseMessage(cause.message) || "请稍后重试";
+    return false;
+  } finally {
+    if (request === courseRequest) loadingCourses.value = false;
+  }
+  if (request !== courseRequest) return false;
   if (token !== generation || accountId !== props.accountId || disposed) return;
   courses.value = recordsForAccount(result, accountId);
-  if (!courses.value.some(item => item.id === selectedCourse.value)) selectedCourse.value = courses.value.find(item => item.id === account.value?.learning_run?.course_id)?.id || courses.value[0]?.id || "";
+  if (!courses.value.some(item => item.id === selectedCourse.value)) {
+    selectedRun.value = "";
+    events.value = []; artifacts.value = []; image.value = "";
+    selectedCourse.value = courses.value.find(item => item.id === account.value?.learning_run?.course_id)?.id || courses.value[0]?.id || "";
+  }
+  return true;
 }
 
 function selectCourse(item) {
@@ -71,7 +94,9 @@ async function addCourse() {
   try {
     const added = await api.addLearningCourse({account_id:accountId,name:courseForm.value.name.trim(),url:courseForm.value.url.trim()});
     if (token !== generation || accountId !== props.accountId) return;
-    await loadCourses(); selectedCourse.value=added.id; selectedRun.value="";
+    const loaded = await loadCourses();
+    if (token !== generation || accountId !== props.accountId || disposed) return;
+    if (loaded) { selectedCourse.value = added.id; selectedRun.value = ""; query.value = ""; }
     addCourseOpen.value=false; courseForm.value={name:"",url:""};
   } catch(failure) { addError.value=conciseMessage(failure.message); }
   finally { addingCourse.value=false; }
@@ -82,6 +107,7 @@ async function collect() {
   if (!account.value || collecting.value[accountId]) return;
   const accountName = account.value?.name || "账号";
   const academicYear = scopeYear.value;
+  message.value = "";
   collecting.value[accountId] = true;
   error.value = "";
   try {
@@ -150,6 +176,7 @@ async function refresh() {
 
 async function reset() {
   const token = ++generation;
+  courseRequest++; loadingCourses.value = false; courseError.value = "";
   query.value = ""; courses.value = []; runs.value = []; events.value = []; artifacts.value = []; image.value = "";
   selectedCourse.value = props.initialCourseId; selectedRun.value = ""; error.value = "";
   message.value = ""; addError.value = ""; addCourseOpen.value = false;
@@ -182,21 +209,34 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
         </div>
       </div>
       <button v-if="account && !yearFilter" class="button light" type="button" @click="addCourseOpen=true"><Plus :size="14" />加入课程</button>
-      <label class="learning-search"><Search :size="14" /><input v-model="query" aria-label="搜索网课" placeholder="搜索课程"></label>
+      <SearchField v-model="query" class="learning-search" label="搜索网课" placeholder="搜索课程" />
+      <div v-if="account && account.status !== 'ready'" class="sync-warning" role="status">账号待授权<button class="text-button" type="button" @click="emit('platforms', account.id)">前往授权</button></div>
+      <div v-if="courseError" class="learning-error" role="alert"><span>课程加载失败。{{ courseError }}</span><button type="button" class="text-button" @click="loadCourses()">重新加载</button></div>
       <div v-if="message" class="learning-message" role="status">{{ message }}</div>
       <div class="learning-course-list">
         <article v-for="item in filtered" :key="item.id" :class="{ selected: selectedCourse === item.id }">
-          <button class="learning-course-select" type="button" @click="selectCourse(item)"><PlatformLogo :platform="item.platform" :size="29" /><span><strong>{{ item.name }}</strong><small>{{ item.semester || (yearFilter && !item.academic_year ? '开课年份未知' : '') }}<template v-if="duplicateName(item)"> · 班级 {{ item.class_id }}</template><template v-if="latest(item.id)"> · {{ statusLabel(latest(item.id).status) }}</template></small></span></button>
-          <button class="icon-button" type="button" :title="latest(item.id) && active.has(latest(item.id).status) ? '查看任务' : '执行课程'" :aria-label="`执行 ${item.name}（班级 ${item.class_id}）`" :disabled="pending[item.id]" @click="execute(item)"><Play :size="15" /></button>
+          <button class="learning-course-select" :aria-current="selectedCourse === item.id ? 'true' : undefined" type="button" @click="selectCourse(item)"><PlatformLogo :platform="item.platform" :size="29" /><span><strong :title="item.name">{{ item.name || '未命名课程' }}</strong><small>{{ item.semester || (yearFilter && !item.academic_year ? '开课年份未知' : '') }}<template v-if="duplicateName(item)"> · 班级 {{ item.class_id }}</template><template v-if="latest(item.id)"> · {{ statusLabel(latest(item.id).status) }}</template></small></span></button>
+          <button class="icon-button" type="button" :title="courseAction(item)" :aria-label="courseAction(item) + '：' + item.name + (item.class_id ? '（班级 ' + item.class_id + '）' : '')" :disabled="pending[item.id] || (!viewing(item) && account.status !== 'ready')" @click="execute(item)">
+            <LoaderCircle v-if="pending[item.id]" class="spinning" :size="15" /><Eye v-else-if="viewing(item)" :size="16" /><Play v-else :size="15" />
+          </button>
         </article>
-        <div v-if="!filtered.length" class="empty-state"><BookOpen :size="26" /><h3>{{ !learningAccounts.length ? '暂无支持网课的账号' : collecting[accountId] ? '正在采集课程' : '暂无课程' }}</h3><button v-if="!learningAccounts.length" class="button light" type="button" @click="emit('platforms')">管理平台账号</button></div>
+        <div v-if="!filtered.length && !courseError" class="empty-state">
+          <LoaderCircle v-if="loadingCourses || collecting[accountId]" class="spinning" :size="24" /><BookOpen v-else :size="26" />
+          <h3 role="status">{{ !learningAccounts.length ? '暂无支持网课的账号' : collecting[accountId] ? '正在采集课程' : loadingCourses ? '正在读取课程' : query.trim() ? '没有匹配的课程' : '暂无课程' }}</h3>
+          <p v-if="account?.status === 'ready' && !loadingCourses && !collecting[accountId] && !query.trim() && !scopeYear">
+            {{ yearFilter ? '点击“采集课程”更新列表。' : '采集课程，或通过课程链接加入。' }}
+          </p>
+          <button v-if="!learningAccounts.length" class="button light" type="button" @click="emit('platforms')">管理平台账号</button>
+          <button v-else-if="query.trim()" class="button light" type="button" @click="query = ''">清除搜索条件</button>
+          <button v-else-if="scopeYear && !loadingCourses && !collecting[accountId]" class="text-button" type="button" @click="year = 0">查看所有年份</button>
+        </div>
       </div>
     </section>
     <section class="learning-detail">
       <header class="learning-run-heading"><div><span class="panel-label"><PlatformLogo :platform="account?.platform" :size="19" />{{ account?.name }}<span v-if="run?.auto_retry_count" class="learning-retry-count">自动重试 {{ run.auto_retry_count }}/3</span></span><h2>{{ run?.course_name || course?.name || '选择课程' }}</h2></div><span v-if="run?.browser_available" class="learning-browser-mode">{{ run.headless ? '后台运行' : '窗口运行' }}</span><span v-if="run" class="job-badge" :class="run.status">{{ statusLabel(run.status) }}</span></header>
       <div v-if="error" class="learning-error" role="alert"><CircleAlert :size="16" />{{ error }}</div>
       <div class="learning-controls">
-        <button v-if="course && !run" class="button dark" type="button" :disabled="pending[course.id]" @click="execute(course)"><Play :size="14" />执行</button>
+        <button v-if="course && !run" class="button dark" type="button" :disabled="pending[course.id] || account.status !== 'ready'" @click="execute(course)"><LoaderCircle v-if="pending[course.id]" class="spinning" :size="14" /><Play v-else :size="14" />{{ pending[course.id] ? '正在创建任务' : '执行' }}</button>
         <button v-if="run?.actions.includes('view_browser')" class="button dark" type="button" @click="liveViewer?.expand()"><Maximize2 :size="14" />实时操控</button>
         <button v-if="run?.actions.includes('open_browser')" class="button dark" type="button" :disabled="pending[run.id]" @click="control('open_browser')"><ExternalLink :size="14" />进入浏览器</button>
         <button v-if="run?.actions.includes('pause')" class="button light" type="button" :disabled="pending[run.id]" @click="control('pause')"><Pause :size="14" />暂停</button>
@@ -209,7 +249,7 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
       </div>
       <div v-if="run && active.has(run.status)" class="learning-progress"><div><strong>{{ run.current_chapter || '准备课程' }}</strong><span>{{ run.progress }}%</span></div><div class="progress-track"><span :style="{ transform: `scaleX(${run.progress / 100})` }"></span></div><p v-if="run.current_unit">{{ run.current_unit }} <span>{{ clock(run.position) }} / {{ clock(run.duration) }}</span></p><p v-if="run.error" class="learning-blocker">{{ conciseMessage(run.error) }}</p></div>
       <p v-else-if="run?.error" class="learning-result-line" :class="run.status">{{ conciseMessage(run.error) }}</p>
-      <div class="learning-live-grid">
+      <div v-if="run" class="learning-live-grid">
         <section class="learning-browser"><LiveBrowser v-if="run?.browser_available" ref="liveViewer" :key="run.id" :run-id="run.id" :native-browser="!run.headless" @open-browser="control('open_browser')" /><ScreenshotViewer v-else-if="image" :image="image" :segments="sections" alt-prefix="网课结果截图" /><div v-else class="empty-state"><MonitorOff v-if="run && !active.has(run.status)" :size="28" /><BookOpen v-else :size="28" /><h3>{{ run && !active.has(run.status) ? '本次没有保存截图' : run && active.has(run.status) ? '正在连接课程浏览器' : '课程浏览器' }}</h3></div></section>
         <aside class="learning-log"><h3>执行日志 <span class="count">{{ events.length }}</span></h3><div class="learning-log-stream" role="log" aria-live="polite"><article v-for="event in [...events].reverse().slice(0,100)" :key="event.id"><span class="event-dot" :class="event.kind"></span><div><strong>{{ logMessage(event) }}</strong><time>{{ new Date(event.created_at).toLocaleTimeString('zh-CN') }}</time></div></article><p v-if="!events.length" class="empty-inline">暂无执行日志</p></div></aside>
       </div>
@@ -235,7 +275,11 @@ onUnmounted(() => { disposed = true; generation++; clearTimeout(timer); });
 .learning-filter-actions select { min-width: 0; height: 36px; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius-control); padding: 0 10px; font-size: var(--text-sm); color: inherit; }
 .learning-filters .button { font-size: var(--text-sm); min-height: 36px; padding: 8px 12px; }
 .learning-search { display: flex; align-items: center; gap: 8px; min-height: 38px; border: 1px solid var(--line); border-radius: var(--radius-control); padding: 8px 10px; color: var(--muted); }
-.learning-search input { min-width: 0; flex: 1; border: 0; background: transparent; font-size: var(--text-sm); outline: none; }
+.learning-courses, .learning-detail { overflow-y: auto; overflow-wrap: anywhere; }
+.learning-course-list { flex-shrink: 0; }
+.learning-courses .learning-course-list { min-height: 140px; }
+.learning-course-list .empty-state { min-height: 140px; padding: 16px 8px; }
+.learning-course-list .text-button, .learning-error button { flex: none; }
 .learning-course-list { flex: 1; min-height: 0; overflow-y: auto; }
 .learning-course-list article { display: flex; align-items: center; gap: 8px; min-height: 72px; border-bottom: 1px solid var(--line); padding: 14px 6px; }
 .learning-course-list article.selected { background: var(--accent-soft); }

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Search, X, RotateCcw, ZoomIn, ZoomOut, Pause, Play, Gamepad2, FileText, Trash2, LoaderCircle, ArrowUpRight, Users, ChevronDown } from "@lucide/vue";
+import { X, RotateCcw, ZoomIn, ZoomOut, Pause, Play, Gamepad2, FileText, Trash2, LoaderCircle, ArrowUpRight, Users, ChevronDown } from "@lucide/vue";
+import SearchField from "../../../shared/controls/SearchField.vue";
 import PlatformLogo from "../../platforms/components/PlatformLogo.vue";
 import { TOWN_DISTRICTS, townDistrict, townTaskKey, townTaskActions } from "../lib/model.js";
 import { conciseMessage } from "../../tasks/lib/presentation.js";
@@ -11,13 +12,16 @@ import { api } from "../../../app/api.js";
 const props = defineProps({
   tasks: { type: Array, default: () => [] }, accounts: { type: Array, default: () => [] },
   monitor: { type: Object, default: null },
-  ready: Boolean, online: Boolean,
+  ready: Boolean, online: Boolean, syncFailed: Boolean,
 });
 const emit = defineEmits(["details", "delete", "create", "open-monitor"]);
 const canvas = ref(null), stage = ref(null), selectedCard = ref(null), hoverCard = ref(null);
 const mascotMarker = ref(null), interactMarker = ref(null), nearbyKey = ref(null);
 const loading = ref(true), graphicsError = ref(""), selectedKey = ref(null), hoveredKey = ref(null);
-const query = ref(""), accountFilter = ref(""), roaming = ref(true), quiet = ref(false);
+const query = defineModel("query", { type: String, default: "" });
+const accountFilter = defineModel("accountFilter", { type: String, default: "" });
+const roaming = ref(true), quiet = ref(false);
+const filterActive = computed(() => Boolean(query.value.trim() || accountFilter.value));
 const currentRoom = ref('office'), interaction = ref(null), bossMarker = ref(null), liveKey = ref(''), streamState = ref('idle');
 const walkState = ref('idle');
 const view = ref('panel');
@@ -155,11 +159,12 @@ onUnmounted(() => { mounted = false; bootGeneration++; screenFeed?.dispose(); co
   <section class="task-town company-workspace" :class="{ 'is-office': view === 'office' }" aria-label="总控中心">
     <div class="town-toolbar">
       <div class="town-filters">
-        <label class="town-search"><Search :size="15" /><input v-model="query" aria-label="搜索公司任务" placeholder="搜索任务、课程、账号"><button v-if="query" class="icon-button" type="button" title="清除搜索" aria-label="清除搜索" @click="query = ''"><X :size="13" /></button></label>
+        <SearchField v-model="query" class="town-search" label="搜索公司任务" placeholder="搜索任务、课程、账号" />
         <select v-model="accountFilter" aria-label="筛选公司账号"><option value="">全部账号</option><option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option></select>
+        <span v-if="filterActive" class="town-match-count" role="status">匹配 {{ filtered.length }} 项</span>
       </div>
       <div class="town-tools">
-        <span class="town-connection" :class="{ offline: !online }"><i></i>{{ online ? '实时同步' : '连接中断' }}</span>
+        <span class="town-connection" :class="{ offline: !online || syncFailed }"><i></i>{{ !online ? '连接中断' : syncFailed ? '同步失败' : ready ? '实时同步' : '同步中' }}</span>
         <button v-if="view === 'office'" class="icon-button" type="button" title="全景视角" aria-label="全景视角" @click="reset"><RotateCcw :size="16" /></button>
         <button v-if="view === 'office'" class="icon-button" type="button" title="拉近视角" aria-label="拉近视角" :disabled="!!graphicsError" @click="zoom(1)"><ZoomIn :size="16" /></button>
         <button v-if="view === 'office'" class="icon-button" type="button" title="拉远视角" aria-label="拉远视角" :disabled="!!graphicsError" @click="zoom(-1)"><ZoomOut :size="16" /></button>
@@ -168,16 +173,27 @@ onUnmounted(() => { mounted = false; bootGeneration++; screenFeed?.dispose(); co
       </div>
     </div>
     <div v-if="view === 'panel'" class="town-panel">
+      <div v-if="!filtered.length" class="town-panel-empty" :class="{ offline: !online || syncFailed }">
+        <h3 v-if="!online || syncFailed" role="status">暂时无法更新任务</h3>
+        <template v-else-if="!ready"><LoaderCircle class="spinning" :size="24" /><h3 role="status">正在同步任务</h3></template>
+        <template v-else-if="filterActive">
+          <h3>没有匹配的任务</h3>
+          <button class="button light" type="button" @click="query = ''; accountFilter = ''">清除筛选</button>
+        </template>
+        <slot v-else name="start"><h3>还没有任务</h3><p>选择作业或网课后，任务进度会显示在这里。</p><button class="button light" type="button" @click="emit('create')">选择作业</button></slot>
+      </div>
+      <template v-else>
       <section v-for="district in TOWN_DISTRICTS" :key="district.id" class="town-panel-group" :style="{ '--district-color': district.color }" :aria-label="district.label + '任务'">
         <header><h3>{{ district.label }}</h3><span>{{ filtered.filter(task => townDistrict(task) === district.id).length }}</span></header>
         <div class="town-panel-list">
           <button v-for="task in filtered.filter(task => townDistrict(task) === district.id)" :key="townTaskKey(task)" class="town-panel-task" type="button" @click="emit('details', task)">
-            <PlatformLogo :platform="taskPlatform(task)" :size="24" /><span><strong :title="task.assignment_title || task.course_name">{{ task.assignment_title || task.course_name }}</strong><small :title="task.account_name + ' · ' + statusText(task)">{{ task.account_name }} · {{ statusText(task) }}</small></span><ArrowUpRight :size="14" aria-hidden="true" />
+            <PlatformLogo :platform="taskPlatform(task)" :size="24" /><span><strong :title="task.assignment_title || task.course_name">{{ task.assignment_title || task.course_name }}</strong><small :title="task.account_name + ' · ' + statusText(task)">{{ task.account_name }} · {{ statusText(task) }}</small>
+              <small v-if="resultText(task)" class="town-task-detail" :title="resultText(task)">{{ resultText(task) }}</small></span><ArrowUpRight :size="14" aria-hidden="true" />
           </button>
           <p v-if="!filtered.some(task => townDistrict(task) === district.id)" class="town-panel-group-empty">暂无任务</p>
         </div>
       </section>
-      <div v-if="!filtered.length" class="town-panel-empty"><span>{{ ready ? '暂无匹配任务' : '正在同步任务' }}</span><button class="button light" type="button" @click="emit('create')">执行作业</button></div>
+      </template>
     </div>
     <div v-else ref="stage" class="town-stage" :class="{ 'has-selection': selected, 'is-roaming': roaming }">
       <canvas ref="canvas" class="town-canvas" tabindex="0" role="application" aria-label="总控中心 3D 场景" aria-description="点击地面自动寻路，WASD 或方向键随时接管移动，空格跳跃。拖动转向，滚轮缩放，靠近角色或老板办公桌按 F 交互。"></canvas>
@@ -203,7 +219,7 @@ onUnmounted(() => { mounted = false; bootGeneration++; screenFeed?.dispose(); co
         </section>
       </Transition>
       <div v-if="graphicsError" class="town-graphics-error" role="status"><p>{{ graphicsError }}</p><button class="button light compact" type="button" @click="boot"><RotateCcw :size="14" />重新加载</button><div class="town-fallback-tasks"><button v-for="task in filtered" :key="townTaskKey(task)" type="button" @click="choose(task)">{{ task.assignment_title }}<ArrowUpRight :size="14" /></button></div></div>
-      <div v-if="ready && !loading && !filtered.length && !graphicsError" class="town-empty"><span>{{ tasks.length ? '没有匹配的任务' : '暂无任务' }}</span><button v-if="tasks.length" class="button light compact" type="button" @click="query = ''; accountFilter = ''">清除筛选</button><button v-else class="button dark compact" type="button" @click="emit('create')">执行作业<ArrowUpRight :size="14" /></button></div>
+      <div v-if="ready && online && !syncFailed && !loading && !filtered.length && !graphicsError" class="town-empty"><span>{{ filterActive ? '没有匹配的任务' : '暂无任务' }}</span><button v-if="filterActive" class="button light compact" type="button" @click="query = ''; accountFilter = ''">清除筛选</button><button v-else-if="accounts.length" class="button dark compact" type="button" @click="emit('create')">选择作业<ArrowUpRight :size="14" /></button></div>
       <aside v-if="!loading && attentionTasks.length" class="town-attention" :class="{ collapsed: attentionCollapsed }" aria-label="待处理任务">
         <button class="town-attention-head" type="button" :aria-expanded="!attentionCollapsed" aria-controls="town-attention-list" @click="attentionCollapsed = !attentionCollapsed"><strong>待处理</strong><span>{{ attentionTasks.length }}</span><ChevronDown :size="14" aria-hidden="true" /></button>
         <ul v-show="!attentionCollapsed" id="town-attention-list">

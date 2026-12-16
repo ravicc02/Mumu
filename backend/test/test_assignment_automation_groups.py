@@ -129,7 +129,7 @@ class AssignmentAutomationGroupTests(unittest.IsolatedAsyncioTestCase):
         group = self.group()
         lock = asyncio.Lock()
         async with lock:
-            with patch.dict(main._collection_locks, {self.account["id"]: lock}), patch.object(main, "dispatch_assignment_group_items", AsyncMock()):
+            with patch.dict(main.concurrency._COLLECTION_LOCKS[main.concurrency.KIND_ASSIGNMENT_COLLECTION], {self.account["id"]: lock}), patch.object(main, "dispatch_assignment_group_items", AsyncMock()):
                 scanned = await main.scan_assignment_auto_group(group["id"])
         self.assertEqual(scanned["last_status"], "failed")
         self.assertIn("该账号正在采集", scanned["last_error"])

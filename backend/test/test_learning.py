@@ -19,7 +19,7 @@ import httpx
 from playwright.async_api import async_playwright
 
 from app.config import Settings
-from app.db import Database
+from app.db import Database, utc_now
 from app.events import EventHub
 from app.services.runtime.browser import chrome_executable
 from app.services.learning.browser import LearningBrowser, RUNTIME
@@ -390,7 +390,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         live = Live()
         self.service.browsers["run"] = SimpleNamespace(live=live)
         app = FastAPI()
-        app.include_router(learning_router(self.service, lambda *args: None, lambda *args: None, lambda *args: None))
+        app.include_router(learning_router(self.service, lambda *args, **kwargs: None, lambda *args, **kwargs: None, lambda *args, **kwargs: None))
         try:
             with TestClient(app) as client:
                 with self.assertRaises(WebSocketDisconnect):
@@ -440,7 +440,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_api_actions_errors_and_no_external_runtime_requirement(self):
         app = FastAPI()
-        app.include_router(learning_router(self.service, lambda account: None, lambda account: None, lambda account: asyncio.Lock()))
+        app.include_router(learning_router(self.service, lambda account, **kwargs: None, lambda account: None, lambda account: asyncio.Lock()))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             capabilities = (await client.get("/api/learning/capabilities")).json()
             self.assertFalse(capabilities["external_runtime_required"])
@@ -601,6 +601,35 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(same.status_code, 200, same.text)
                 self.assertEqual(screenshot.await_count, 2)
 
+    async def test_learning_collect_marks_login_error_on_stale_snapshot(self):
+        class ExpiredBrowser(FakeLearningBrowser):
+            async def open(self):
+                raise RuntimeError("学习通登录态已失效，请刷新 Cookie")
+        self.service.browser_factory = ExpiredBrowser
+        with self.assertRaises(RuntimeError):
+            await self.service.collect(self.account["id"], 2026)
+        self.assertEqual(self.db.get_account(self.account["id"])["status"], "login_error")
+
+    async def test_learning_collect_does_not_overwrite_newer_authorization(self):
+        stale = self.db.get_account(self.account["id"])
+        captured = {}
+
+        class ReauthDuringOpen(FakeLearningBrowser):
+            async def open(self):
+                # 采集打开浏览器期间，另一处完成了授权刷新。
+                self.db.update_account(self.account["id"], status="ready",
+                                       last_login_at=utc_now(), last_login_error=None)
+                captured["latest"] = self.db.get_account(self.account["id"])
+                raise RuntimeError("学习通登录态已失效，请刷新 Cookie")
+
+        reauth = ReauthDuringOpen(self.account)
+        reauth.db = self.db
+        self.service.browser_factory = lambda account, **kwargs: reauth
+        with self.assertRaises(RuntimeError):
+            await self.service.collect(self.account["id"], 2026)
+        current = self.db.get_account(self.account["id"])
+        self.assertEqual(current["status"], "ready")
+        self.assertNotEqual(current["last_login_at"], stale["last_login_at"])
 
     async def test_course_skips_completed_chapters_and_rechecks_before_opening(self):
         class AlreadyFinishedBrowser(FakeLearningBrowser):

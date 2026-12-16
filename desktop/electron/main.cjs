@@ -123,6 +123,9 @@ function startBackend(pythonCommand) {
     env: {
       ...process.env,
       ...(runtimeEnv || {}),
+      // 仅官方版安装包标记为 official：后端据此忽略开发机环境/.env 的模型地址与密钥，
+      // 干净安装返回空模型配置。开源版与开发预览不设置，保留开发者显式配置能力。
+      ...(app.isPackaged && hostedMode ? { MUMU_EDITION: "official" } : {}),
       PYTHONUNBUFFERED: "1"
     }
   });

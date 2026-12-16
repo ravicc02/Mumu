@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, ref, watch } from "vue";
+import SearchField from "../../../shared/controls/SearchField.vue";
 import { BookOpen, Check, ClipboardList, Cpu, Database, Globe2, Info, Search, Settings2, UserRound, X } from "@lucide/vue";
 import { filterSettingsNavigation, settingsNavigation } from "../lib/navigation.js";
 import LocalAccountSettings from "../../accounts/components/LocalAccountSettings.vue";
@@ -35,10 +36,7 @@ async function directory(kind){feedback.value="";feedbackError.value=false;try{c
               <span class="application-settings-mark"><img src="/brand/mumu.png" width="26" height="26" alt="" /></span>
               <div><span>Mumu</span><h1>设置</h1></div>
             </div>
-            <label class="search-field application-settings-search">
-              <Search :size="15" />
-              <input v-model="query" type="search" placeholder="搜索设置" aria-label="搜索设置">
-            </label>
+            <SearchField v-model="query" class="application-settings-search" label="搜索设置" clear-label="清除设置搜索" />
             <nav ref="navEl" class="settings-nav" aria-label="设置分类">
               <span class="settings-nav-indicator" :class="{shown:indicator.show,animate:indicator.animate}" :style="{transform:`translateY(${indicator.top}px)`,height:indicator.height+'px'}" aria-hidden="true"></span>
               <section v-for="group in groups" :key="group || 'primary'">

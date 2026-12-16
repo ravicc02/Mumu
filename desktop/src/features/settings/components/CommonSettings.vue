@@ -6,13 +6,31 @@ import { applyAppearance, loadAppearance, saveAppearance } from "../../../app/li
 
 const themeModes = [{ id: "system", label: "跟随系统", icon: Monitor }, { id: "light", label: "亮色", icon: Sun }, { id: "dark", label: "暗色", icon: Moon }];
 const appearance = ref(loadAppearance());
+const appearanceError = ref("");
 function commitAppearance(next) {
+  const previous = appearance.value;
   appearance.value = next;
-  saveAppearance(next);
   applyAppearance(next);
+  appearanceError.value = "";
+  if (!saveAppearance(next)) {
+    appearance.value = previous;
+    applyAppearance(previous);
+    appearanceError.value = "无法保存外观，已恢复原设置。请检查本地存储权限。";
+  }
+}
+function navigateTheme(event) {
+  const direction = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+  if (!direction) return;
+  event.preventDefault();
+  const index = themeModes.findIndex(mode => mode.id === appearance.value.theme);
+  setTheme(themeModes[(index + direction + themeModes.length) % themeModes.length].id);
+  event.currentTarget.querySelectorAll("button")[themeModes.findIndex(mode => mode.id === appearance.value.theme)]?.focus();
 }
 function setTheme(theme) { commitAppearance({ ...appearance.value, theme }); }
-function setReduceMotion(event) { commitAppearance({ ...appearance.value, reduceMotion: Boolean(event.target.checked) }); }
+function setReduceMotion(event) {
+  commitAppearance({ ...appearance.value, reduceMotion: Boolean(event.target.checked) });
+  event.target.checked = appearance.value.reduceMotion;
+}
 
 const props=defineProps({
   autoCheck:{type:Boolean,default:true},
@@ -45,6 +63,7 @@ async function toggleAutoLaunch(event) {
   const previous=autoLaunch.value;
   const next=Boolean(event.target.checked);
   pending.value="auto-launch";
+  autoLaunch.value=next;
   error.value="";
   try {
     const state=await window.desktopApi.setAutoLaunch(next);
@@ -90,12 +109,13 @@ onMounted(loadAutoLaunch);
           <span>
             <strong>主题</strong>
           </span>
-          <div class="appearance-choice" role="radiogroup" aria-label="主题">
+          <div class="appearance-choice" role="radiogroup" aria-label="主题" @keydown="navigateTheme">
             <button
               v-for="mode in themeModes"
               :key="mode.id"
               type="button"
               role="radio"
+              :tabindex="appearance.theme === mode.id ? 0 : -1"
               :aria-checked="appearance.theme === mode.id"
               :class="{ active: appearance.theme === mode.id }"
               @click="setTheme(mode.id)">
@@ -113,6 +133,7 @@ onMounted(loadAutoLaunch);
             :checked="appearance.reduceMotion"
             @change="setReduceMotion" />
         </label>
+        <p v-if="appearanceError" class="common-settings-error" role="alert">{{ appearanceError }}</p>
       </div>
     </section>
     <section class="settings-card">

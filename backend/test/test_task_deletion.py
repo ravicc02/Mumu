@@ -111,7 +111,7 @@ class TaskDeletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_learning_routes_reject_busy_runs_and_preserve_the_course(self):
         app = FastAPI()
-        app.include_router(learning_router(self.service, lambda *args: None, lambda *args: None, lambda *args: None))
+        app.include_router(learning_router(self.service, lambda *args, **kwargs: None, lambda *args, **kwargs: None, lambda *args, **kwargs: None))
         run = self.service.store.create_run(self.course["id"])
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             endpoint = f"/api/learning/runs/{run['id']}"

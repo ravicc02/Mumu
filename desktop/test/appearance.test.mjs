@@ -22,9 +22,14 @@ test('外观偏好缺失或损坏时回到跟随系统', () => {
 
 test('保存外观偏好使用固定键', () => {
   const storage = memory(null);
-  saveAppearance({ theme: 'light', reduceMotion: false }, storage);
+  assert.equal(saveAppearance({ theme: 'light', reduceMotion: false }, storage), true);
   assert.equal(storage.saved[0], APPEARANCE_KEY);
   assert.deepEqual(JSON.parse(storage.saved[1]), { theme: 'light', reduceMotion: false });
+});
+
+test('外观偏好写入被拒绝时通知调用者回滚', () => {
+  const storage = { setItem() { throw new Error('read only'); } };
+  assert.equal(saveAppearance({ theme: 'dark' }, storage), false);
 });
 
 test('主题解析：显式选择优先，跟随系统时看系统偏好', () => {

@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -13,12 +14,14 @@ import httpx
 from app import main
 from app.config import Settings
 from app.db import Database
+from app.services.assignments.availability import PLATFORM_TIMEZONE
 from app.services.notifications.collection import initialize_baseline, ledger_key, notify_new_assignments
 from app.services.notifications.delivery import _weixin_text, notification_preferences, send_completion_notification
 
 
 class CollectionNotificationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.deadline = (datetime.now(PLATFORM_TIMEZONE) + timedelta(days=30)).isoformat(timespec="minutes")
         self.root = tempfile.TemporaryDirectory()
         self.settings = Settings(data_root=Path(self.root.name))
         self.settings.ensure_directories()
@@ -37,7 +40,7 @@ class CollectionNotificationTests(unittest.IsolatedAsyncioTestCase):
 
     def item(self, identifier="new"):
         return {"id": identifier, "status": "unfinished", "submittable": True,
-                "course_name": "计算机科学", "title": f"作业 {identifier}", "deadline_text": "11-30 23:59"}
+                "course_name": "计算机科学", "title": f"作业 {identifier}", "deadline_text": self.deadline}
 
     async def notify(self, items, sender, scheduled=True, account=None):
         account = account or self.account
@@ -157,7 +160,7 @@ class CollectionNotificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduled_collection_sends_only_genuinely_new_verified_assignments(self):
         async def collect(database, account_id, year, **kwargs):
-            item = {"courseId": "c", "classId": "class", "workId": "new-work", "courseName": "计算机科学", "title": "新增作业", "academicYear": year, "status": "unfinished", "submittable": True, "taskUrl": "https://example.test/work", "deadlineText": "11-30 23:59"}
+            item = {"courseId": "c", "classId": "class", "workId": "new-work", "courseName": "计算机科学", "title": "新增作业", "academicYear": year, "status": "unfinished", "submittable": True, "taskUrl": "https://example.test/work", "deadlineText": self.deadline}
             item["id"] = database.upsert_assignment(account_id, "chaoxing", item, self.settings, run_id=kwargs["run_id"])
             return {"assignments": [item], "total_courses": 1, "processed_courses": 1, "failed_courses": 0, "failed_course_ids": [], "errors": []}
         platform = SimpleNamespace(collect_assignments=collect)
@@ -175,5 +178,5 @@ class CollectionNotificationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_new_assignment_message_contains_account_course_and_deadline(self):
         text = _weixin_text({"event": "assignments_discovered", "account": "one", "assignments": [self.item()]})
-        for value in ("新作业", "one", "计算机科学", "11-30 23:59"):
+        for value in ("新作业", "one", "计算机科学", self.deadline):
             self.assertIn(value, text)

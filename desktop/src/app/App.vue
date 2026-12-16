@@ -1,5 +1,6 @@
 <script setup>
 import ChoiceInput from "../shared/controls/ChoiceInput.vue";
+import SearchField from "../shared/controls/SearchField.vue";
 import ToggleSwitch from "../shared/controls/ToggleSwitch.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import QRCode from "qrcode";
@@ -10,12 +11,12 @@ import { onboardingComplete, completeOnboarding, onboardingPreviouslyCompleted }
 import { waitForBackendHealth } from "./lib/backend-connection.js";
 import { LAUNCH_MINIMUM_MS, launchMessageForState, launchProgressForState, launchRequiresSetup } from "./lib/launch.js";
 import {
-  Check, CheckCheck, Circle, CircleAlert, ClipboardList, ClipboardCheck,
+  Check, CheckCheck, Circle, CircleAlert, ClipboardList, ClipboardCheck, CloudOff, Info, Undo2,
   Ellipsis, ExternalLink, FileText, Layers3,
   LayoutDashboard, LoaderCircle, LogIn, Monitor, BookOpen,
   Pause, Play, PlugZap, Plus, RefreshCw, RotateCcw, Save,
   Settings2, Square, X, CircleHelp,
-  Search, ArrowUpRight, ChevronLeft, ChevronRight, ArrowDownUp,
+  ArrowUpRight, ChevronLeft, ChevronRight, ArrowDownUp,
   Maximize2, Minimize2, PanelRightClose, PanelRightOpen,
   ShieldCheck, Trash2
 } from "@lucide/vue";
@@ -82,6 +83,10 @@ const connectors = [
 ];
 
 const activePage = ref("dashboard");
+const dashboardSearch = ref("");
+const dashboardAccount = ref("");
+const syncFailed = ref(false);
+const retryingSync = ref(false);
 const taskMonitor = ref(null);
 const townMonitor = ref(null);
 const selectedPlatformId = ref("chaoxing");
@@ -89,6 +94,7 @@ const availabilityNow = ref(Date.now());
 const collectionBatchBusy = ref(false);
 const collectionBatchRows = ref([]);
 const assignmentQuery = ref("");
+let assignmentScrollTop = 0;
 const initialAssignmentFilter = preference(`assignment-filter:${preference('account', '')}`, 'processable');
 const assignmentFilter = ref(['processable', 'unprocessable'].includes(initialAssignmentFilter) ? initialAssignmentFilter : 'processable');
 const assignmentSort = ref("course");
@@ -145,7 +151,10 @@ const selectedAccountId = ref(preference("account", ""));
 const assignmentListCache = createAssignmentListCache({
   fetchAssignments: accountId => api.assignments({ accountId, submittable: false }),
   changed: (accountId, records) => {
-    if (accountId === selectedAccountId.value) assignments.value = records;
+    if (accountId === selectedAccountId.value) {
+      assignments.value = records;
+      assignmentLoadError.value = "";
+    }
   },
 });
 const collectionController = createCollectionController({
@@ -185,7 +194,8 @@ const authorizationOpen = ref(false);
 const authorizationState = ref({ status: "idle", platform: "chaoxing", accountId: "", account: null, message: "", error: "" });
 
 const notice = ref("");
-const busy = ref(false);
+const refreshingAccounts = ref(new Set());
+const creatingAssignments = ref(new Map());
 const error = ref("");
 const screenshot = ref("");
 const profilePreview = ref("");
@@ -195,8 +205,16 @@ const previewLoading = ref(false);
 const autoSubmit = ref(false);
 const interactiveBrowser = true;
 const selectedAssignmentIds = ref([]);
+const previousSelection = ref([]);
+const assignmentLoadError = ref("");
+const assignmentLoading = ref(false);
+let assignmentRequest = 0;
 watch(assignmentFilter, () => { selectedAssignmentIds.value = []; });
-const batchCreating = ref(false);
+const batchAccounts = ref(new Set());
+const batchCreating = computed(() => batchAccounts.value.has(selectedAccountId.value));
+const creatingForAccount = computed(() => creatingAssignments.value.get(selectedAccountId.value));
+const canStartAssignments = computed(() => health.value?.ok && !syncFailed.value && !assignmentLoadError.value
+  && !batchCreating.value && !creatingForAccount.value && !refreshingAccounts.value.has(selectedAccountId.value));
 const openingAssignmentId = ref("");
 const inspectingAssignmentId = ref("");
 const selectableAssignments = computed(() => filteredAssignments.value.filter(directlyAnswerable));
@@ -388,6 +406,37 @@ const assignmentWorkspaceItems = [
   { value: "automation", label: "自动处理" },
 ];
 const selectedCount = computed(() => selectedAssignmentIds.value.length);
+const visibleSelection = computed(() => {
+  const visible = new Set(selectableAssignments.value.map(item => item.id));
+  return selectedAssignmentIds.value.filter(id => visible.has(id));
+});
+const hiddenCount = computed(() => selectedCount.value - visibleSelection.value.length);
+watch([selectedAccountId, assignmentFilter, selectedSemester, setupScope, batchCreating], () => {
+  previousSelection.value = [];
+}, { flush: "sync" });
+watch([selectedAccountId, assignmentFilter, selectedSemester, assignmentSort, assignmentQuery, setupScope, assignmentWorkspaceView], () => {
+  assignmentScrollTop = 0;
+  const board = document.querySelector(".assignment-board");
+  if (board) board.scrollTop = 0;
+});
+function restoreAssignmentScroll({ el }) {
+  if (assignmentWorkspaceView.value === "list") el.scrollTop = assignmentScrollTop;
+}
+function rememberAssignmentScroll(event) {
+  if (assignmentWorkspaceView.value === "list") assignmentScrollTop = event.currentTarget.scrollTop;
+}
+function clearSelection(keepVisible = false) {
+  previousSelection.value = selectedAssignmentIds.value;
+  selectedAssignmentIds.value = keepVisible ? visibleSelection.value : [];
+}
+function undoSelection() {
+  const available = new Set(assignments.value.filter(item => directlyAnswerable(item) &&
+    assignmentOutstanding(item, new Date()) && (!selectedSemester.value || selectedSemester.value === item.semester)
+  ).map(item => item.id));
+  selectedAssignmentIds.value = previousSelection.value.filter(id => available.has(id));
+  if (selectedCount.value < previousSelection.value.length) notice.value = "列表已更新，仅恢复仍可处理的作业。";
+  previousSelection.value = [];
+}
 const browserShowsCapture = computed(() => Boolean(platformLiveJob.value && (selectedAccountActiveJob.value || captureMode.value === "task")));
 
 function accountPlatform(accountId) {
@@ -665,7 +714,8 @@ function hasActiveJobForAccount(accountId) {
 }
 
 function accountOperationBusy(accountId) {
-  return hasActiveJobForAccount(accountId)
+  return refreshingAccounts.value.has(accountId) || creatingAssignments.value.has(accountId) || batchAccounts.value.has(accountId)
+    || hasActiveJobForAccount(accountId)
     || Boolean(accounts.value.find(account => account.id === accountId)?.learning_run)
     || Boolean(accountCollections.value[accountId]?.pending || accountCollections.value[accountId]?.run?.status === "running");
 }
@@ -901,14 +951,20 @@ function openConnector(connector) {
 }
 
 async function loadAssignments({ fresh = false } = {}) {
+  const request = ++assignmentRequest;
+  assignmentLoadError.value = "";
+  assignmentLoading.value = false;
   if (!supportsBusiness(selectedAccount.value, "assignments")) { assignments.value = []; return; }
   const accountId = selectedAccountId.value;
   assignments.value = assignmentListCache.read(accountId);
+  assignmentLoading.value = true;
   try {
     await assignmentListCache.refresh(accountId, { fresh });
   } catch (cause) {
-    if (accountId === selectedAccountId.value) setError(cause);
+    if (request === assignmentRequest && accountId === selectedAccountId.value) assignmentLoadError.value = conciseMessage(cause.message) || "请稍后重试";
     return;
+  } finally {
+    if (request === assignmentRequest) assignmentLoading.value = false;
   }
   if (accountId !== selectedAccountId.value) return;
   const ids = new Set(assignments.value.map(item => item.id));
@@ -955,8 +1011,12 @@ async function loadJobs() {
     learningRuns.value = courses.filter(run => !removed.has(run.id)).map(run => mergeJobState(learningRuns.value.find(previous => previous.id === run.id), run));
     celebrateCompletions();
     taskSnapshotAt.value = Date.now();
+    syncFailed.value = false;
     if (!selectedJobId.value && jobs.value.length > 0) await selectJob(jobs.value[0].id);
-  })().finally(() => { jobsRefreshPromise = null; });
+  })().catch(cause => {
+    syncFailed.value = true;
+    throw cause;
+  }).finally(() => { jobsRefreshPromise = null; });
   return jobsRefreshPromise;
 }
 
@@ -1016,14 +1076,26 @@ function syncLaunchState(next) {
   else launchDetail.value = "正在检查浏览器、自动化组件与运行库";
 }
 
+async function retrySync() {
+  if (retryingSync.value) return;
+  retryingSync.value = true;
+  try {
+    if (health.value?.ok) await loadJobs();
+    else await connectBackend();
+    if (health.value?.ok && !syncFailed.value) notice.value = "同步已恢复";
+  } catch (cause) { setError(cause); }
+  finally { retryingSync.value = false; }
+}
+
 function startConnectionMonitor() {
   if (connectionTimer) clearInterval(connectionTimer);
   connectionTimer = setInterval(async () => {
     availabilityNow.value = Date.now();
-    const wasOffline = !health.value;
+    if (connecting || retryingSync.value) return;
+    const wasOffline = !health.value?.ok;
     await loadHealth({ silent: true });
-    if (wasOffline && health.value) {
-      await connectBackend();
+    if (wasOffline && health.value?.ok) {
+      await connectBackend().catch(setError);
     } else if (health.value) {
       try {
         await Promise.all([loadJobs(), loadAccounts()]);
@@ -1100,7 +1172,8 @@ async function authorizeAccount(account) {
 
 async function refreshAccountCookie(account) {
   accountMenuId.value = "";
-  busy.value = true;
+  if (refreshingAccounts.value.has(account.id)) return;
+  refreshingAccounts.value.add(account.id);
   try {
     const result = await api.refreshSession(account.id);
     notice.value = result.message;
@@ -1112,7 +1185,7 @@ async function refreshAccountCookie(account) {
   } catch (refreshError) {
     setError(refreshError);
   } finally {
-    busy.value = false;
+    refreshingAccounts.value.delete(account.id);
   }
 }
 
@@ -1268,9 +1341,13 @@ async function collectAllAccounts() {
 }
 
 async function createJob(assignment) {
-  busy.value = true;
+  const accountId = assignment.account_id;
+  if (accountId !== selectedAccountId.value || !canStartAssignments.value) return;
+  creatingAssignments.value.set(accountId, assignment.id);
+  const accountName = selectedAccount.value?.name || "当前账号";
   error.value = "";
-  notice.value = `正在创建任务：${assignment.title}`;
+  const pendingNotice = accountName + " · 正在创建任务 · " + assignment.title;
+  notice.value = pendingNotice;
   try {
     if (assignmentExpired(assignment)) throw new Error("作业已超过截止时间，请重新采集确认。");
     const job = await api.createJob(
@@ -1283,11 +1360,12 @@ async function createJob(assignment) {
       if (job.blocked_by_job_id) await openTaskDetails(job.id);
       else await selectJob(job.id);
     }
-    notice.value = `Agent 任务已创建：${assignment.title}`;
+    notice.value = accountName + " · 任务已创建 · " + assignment.title;
   } catch (jobError) {
-    setError(jobError);
+    if (notice.value === pendingNotice) notice.value = "";
+    error.value = accountName + " · " + (conciseMessage(jobError.message) || "请检查任务列表后重试。");
   } finally {
-    busy.value = false;
+    creatingAssignments.value.delete(accountId);
   }
 }
 
@@ -1345,6 +1423,7 @@ async function openAssignment(assignment) {
 }
 
 function toggleAssignmentSelection(assignmentId) {
+  previousSelection.value = [];
   if (selectedAssignmentIds.value.includes(assignmentId)) {
     selectedAssignmentIds.value = selectedAssignmentIds.value.filter(
       (id) => id !== assignmentId
@@ -1358,6 +1437,7 @@ function toggleAssignmentSelection(assignmentId) {
 }
 
 function toggleSelectAllAssignments() {
+  previousSelection.value = [];
   const visibleIds = new Set(selectableAssignments.value.map(assignment => assignment.id));
   if (allFilteredSelected.value) {
     selectedAssignmentIds.value = selectedAssignmentIds.value.filter(id => !visibleIds.has(id));
@@ -1367,6 +1447,7 @@ function toggleSelectAllAssignments() {
 }
 
 async function createBatchJobs() {
+  if (!canStartAssignments.value || hiddenCount.value) return;
   const candidates = assignments.value.filter((assignment) => (
     selectedAssignmentIds.value.includes(assignment.id)
   ));
@@ -1390,7 +1471,7 @@ async function createBatchJobs() {
     return;
   }
   if (autoSubmit.value && selected.some(assignment => assignment.platform !== 'educoder')) {
-    pendingLaunch.value = { kind: "batch", assignments: selected };
+    pendingLaunch.value = { kind: "batch", assignments: selected, skipped };
     launchConfirmOpen.value = true;
     return;
   }
@@ -1398,12 +1479,13 @@ async function createBatchJobs() {
 }
 
 async function executeBatchJobs(selected, skipped = 0) {
-  batchCreating.value = true
-  busy.value = true
+  const batchAccountId = selected[0]?.account_id || selectedAccountId.value;
+  if (batchAccountId !== selectedAccountId.value || !canStartAssignments.value || hiddenCount.value) return;
+  batchAccounts.value.add(batchAccountId);
+  const accountName = selectedAccount.value?.name || "当前账号";
   error.value = ""
   const createdJobs = []
   const failures = []
-  const batchAccountId = selected[0]?.account_id || selectedAccountId.value;
   const submit = autoSubmit.value;
   const interactive = interactiveBrowser;
   batchFailures.value = [];
@@ -1431,14 +1513,13 @@ async function executeBatchJobs(selected, skipped = 0) {
       await selectJob(createdJobs[0].id)
     }
     const skippedText = skipped ? `，跳过 ${skipped} 个已有任务` : "";
-    notice.value = failures.length
+    notice.value = accountName + " · " + (failures.length
       ? `已创建 ${createdJobs.length} 个任务，${failures.length} 个失败${skippedText}`
-      : `已创建 ${createdJobs.length} 个 Agent 任务${skippedText}`
+      : `已创建 ${createdJobs.length} 个任务${skippedText}`);
   } catch (batchError) {
     setError(batchError)
   } finally {
-    batchCreating.value = false
-    busy.value = false
+    batchAccounts.value.delete(batchAccountId);
   }
 }
 
@@ -1455,7 +1536,7 @@ async function confirmAutoSubmitLaunch() {
     return;
   }
   if (pending.kind === "batch") {
-    await executeBatchJobs(pending.assignments);
+    await executeBatchJobs(pending.assignments, pending.skipped);
   }
 }
 
@@ -2063,6 +2144,7 @@ function goToAssignments(accountId) {
   }
   accountMenuId.value = "";
   if (accountId) selectedAccountId.value = accountId;
+  assignmentWorkspaceView.value = "list";
   taskDetailsOpen.value = false;
   activePage.value = "assignments";
 }
@@ -2156,6 +2238,11 @@ watch(weixinModalOpen, open => {
 watch([activePage, accounts], ensureBusinessAccount, { flush: "sync" });
 
 watch(selectedAccountId, async () => {
+  assignmentRequest++;
+  assignmentLoadError.value = "";
+  assignmentLoading.value = false;
+  selectedAssignmentIds.value = [];
+  assignments.value = [];
   if (!selectedAccountId.value) return;
   const accountId = selectedAccountId.value;
   assignments.value = assignmentListCache.read(accountId);
@@ -2163,7 +2250,6 @@ watch(selectedAccountId, async () => {
   assignmentFilter.value = ['processable','unprocessable'].includes(savedFilter) ? savedFilter : 'processable';
   selectedSemester.value = preference(`semester:${accountId}`, '');
   semesters.value = [...new Set(assignments.value.map(item => item.semester).filter(Boolean))].sort().reverse();
-  selectedAssignmentIds.value = [];
   remember("account", selectedAccountId.value);
   if (["assignments", "learning"].includes(activePage.value)) remember("account:" + activePage.value, selectedAccountId.value);
   assignmentQuery.value = "";
@@ -2198,6 +2284,8 @@ watch(assignmentFilter, value => {
 
 watch(setupScope, (scope, previous) => {
   if (previous && scope !== previous) {
+    dashboardSearch.value = dashboardAccount.value = "";
+    selectedAssignmentIds.value = [];
     assignmentListCache.clear();
     assignments.value = [];
   }
@@ -2301,7 +2389,7 @@ onUnmounted(() => {
       </div>
       <div class="topbar-breadcrumb"><span>{{ isolatedPreview ? '隔离验证' : '工作区' }}</span><ChevronRight :size="13" /><strong>{{ navItems.find(item => item.id === activePage)?.label }}</strong></div>
       <div class="topbar-meta">
-        <TaskMonitor ref="taskMonitor" :hide-trigger="false" @summary="townMonitor = $event" :tasks="recentAssignmentJobs" :removed-ids="deletedTaskIds" :accounts="accounts" :ready="taskSnapshotAt > 0 && Boolean(settingsInfo?.data_root)" :online="Boolean(health?.ok)" :scope="settingsInfo?.data_root || ''" :updated-at="taskSnapshotAt" :creating="batchCreating" :refresh="loadJobs" @open-task="openOverviewTask" @open-dashboard="activePage = 'dashboard'" />
+        <TaskMonitor ref="taskMonitor" :hide-trigger="false" @summary="townMonitor = $event" :tasks="recentAssignmentJobs" :removed-ids="deletedTaskIds" :accounts="accounts" :ready="taskSnapshotAt > 0 && Boolean(settingsInfo?.data_root)" :online="Boolean(health?.ok) && !syncFailed" :scope="settingsInfo?.data_root || ''" :updated-at="taskSnapshotAt" :creating="batchAccounts.size > 0" :refresh="loadJobs" @open-task="openOverviewTask" @open-dashboard="activePage = 'dashboard'" />
       </div>
     </header>
 
@@ -2328,11 +2416,16 @@ onUnmounted(() => {
         </button>
         <div class="side-nav-footer">
           <button class="icon-button sidebar-about" type="button" title="帮助与关于" aria-label="帮助与关于" @click="openSettings('about')"><CircleHelp :size="19" :stroke-width="1.7" /></button>
-          <button class="sidebar-profile" :class="{active:settingsOpen}" type="button" :title="localProfile.nickname + ' · 设置'" aria-label="打开设置" :aria-expanded="settingsOpen" aria-controls="application-settings-dialog" @click="openSettings('account')"><LocalProfileAvatar :profile="localProfile" :size="36" /></button>
+          <button class="sidebar-profile" :class="{active:settingsOpen}" type="button" :title="localProfile.nickname + ' · 设置'" aria-label="打开设置" :aria-expanded="settingsOpen" aria-controls="application-settings-dialog" @click="openSettings('account')"><LocalProfileAvatar :profile="localProfile" :size="36" /><span>设置</span></button>
         </div>
       </nav>
 
       <div class="app-feedback">
+        <div v-if="launchComplete && (!health?.ok || syncFailed)" class="sync-warning" role="status">
+          <CloudOff :size="16" />
+          <span>{{ health?.ok ? '任务同步失败' : '本地服务已断开' }}{{ taskSnapshotAt ? '，当前显示上次同步的数据' : '' }}</span>
+          <button class="text-button" type="button" :disabled="retryingSync" @click="retrySync"><RefreshCw :size="14" :class="{ spinning: retryingSync }" />{{ retryingSync ? '重连中…' : '立即重试' }}</button>
+        </div>
         <button
           v-if="activeJob"
           class="global-job-strip"
@@ -2356,7 +2449,7 @@ onUnmounted(() => {
         </button>
         <Transition name="notice">
           <div v-if="notice" class="notice-line" role="status" aria-live="polite">
-            <Check :size="15" aria-hidden="true" />
+            <Info :size="15" aria-hidden="true" />
             <span>{{ notice }}</span>
             <button class="icon-button" type="button" aria-label="关闭通知" title="关闭" @click="notice = ''"><X :size="14" /></button>
           </div>
@@ -2367,11 +2460,31 @@ onUnmounted(() => {
       <main v-if="activePage === 'dashboard'" key="dashboard" class="dashboard-layout">
 <section class="dashboard-main town-dashboard">
           <div class="page-heading dashboard-heading">
-            <div><h2>总控中心 <span class="heading-count">{{ recentAssignmentJobs.length }}</span></h2></div>
-            <button class="button dark" type="button" @click="goToAssignments()"><Plus :size="15" />执行作业</button>
+            <div><h2>总控中心 <span v-if="taskSnapshotAt" class="heading-count">{{ recentAssignmentJobs.length }}</span></h2></div>
+            <div v-if="recentAssignmentJobs.length" class="dashboard-actions">
+              <button v-if="learningAccounts.length" class="button light" type="button" @click="goToPage('learning')"><BookOpen :size="15" />选择网课</button>
+              <button v-if="assignmentAccounts.length" class="button dark" type="button" @click="goToAssignments()"><ClipboardList :size="15" />选择作业</button>
+              <button v-if="!assignmentAccounts.length && !learningAccounts.length" class="button dark" type="button" @click="goToPage('platforms')"><Plus :size="15" />添加平台账号</button>
+            </div>
           </div>
 
-          <TaskTown :monitor="townMonitor" :tasks="recentAssignmentJobs" :accounts="accounts" :ready="taskSnapshotAt > 0" :online="Boolean(health?.ok)" @open-monitor="taskMonitor?.open()" @details="openOverviewTask" @delete="requestDeleteTask" @create="goToAssignments()" />
+          <TaskTown v-model:query="dashboardSearch" v-model:account-filter="dashboardAccount" :sync-failed="syncFailed" :monitor="townMonitor" :tasks="recentAssignmentJobs" :accounts="accounts" :ready="taskSnapshotAt > 0" :online="Boolean(health?.ok)" @open-monitor="taskMonitor?.open()" @details="openOverviewTask" @delete="requestDeleteTask" @create="accounts.length ? goToAssignments() : goToPage('platforms')">
+            <template #start>
+              <template v-if="!accounts.some(item => item.status === 'ready')">
+                <h3>{{ accounts.length ? '请先授权平台账号' : '连接你的学习平台' }}</h3>
+                <p>授权后，可以选择作业或网课，在这里查看任务进度。</p>
+                <button class="button dark" type="button" @click="goToPage('platforms')"><Layers3 :size="16" />选择平台</button>
+              </template>
+              <template v-else>
+                <h3>还没有任务</h3>
+                <div class="dashboard-actions">
+                  <button v-if="assignmentAccounts.length" class="button dark" type="button" @click="goToAssignments()"><ClipboardList :size="15" />选择作业</button>
+                  <button v-if="learningAccounts.length" class="button light" type="button" @click="goToPage('learning')"><BookOpen :size="15" />选择网课</button>
+                  <button v-if="!assignmentAccounts.length && !learningAccounts.length" class="button light" type="button" @click="goToPage('platforms')">管理平台账号</button>
+                </div>
+              </template>
+            </template>
+          </TaskTown>
         </section>
         <aside class="overview-rail">
           <div class="section-title"><h3>平台账号</h3><span class="count">{{ accounts.length }}</span></div>
@@ -2388,7 +2501,7 @@ onUnmounted(() => {
       </main>
 
       <PlatformWorkspace v-else-if="activePage === 'platforms'" key="platforms" v-model="selectedPlatformId" :platforms="platforms" :accounts="accounts" :selected-account-id="selectedAccountId" :menu-id="accountMenuId" :login-account-id="loginAccountId" :is-busy="accountOperationBusy" @add="addPlatformAccount" @authorize="authorizeAccount" @confirm-authorization="confirmPlatformAuthorization" @refresh-cookie="refreshAccountCookie" @delete="openDeleteAccount" @menu="toggleAccountMenu" @menu-keydown="navigateAccountMenu" @assignments="goToAssignments" @learning="goToLearning" />
-      <AttendanceWorkspace v-else-if="activePage === 'attendance'" key="attendance" :accounts="accounts" @authorize="id => id ? goToAccount(id) : goToPage('platforms')"/>
+      <AttendanceWorkspace v-else-if="activePage === 'attendance'" key="attendance" :accounts="accounts" @authorize="id => goToAccount(id || '')" @domain="openSettings('attendance')" />
 
       <main
         v-else-if="activePage === 'assignments'"
@@ -2432,7 +2545,7 @@ onUnmounted(() => {
           <p v-if="!assignmentAccounts.length" class="empty-inline">暂无账号</p>
         </aside>
 
-        <section class="assignment-board">
+        <section class="assignment-board" @vue:mounted="restoreAssignmentScroll" @scroll="rememberAssignmentScroll">
           <div class="board-heading">
             <div class="assignment-heading-line">
               <div>
@@ -2478,7 +2591,7 @@ onUnmounted(() => {
           <template v-if="assignmentWorkspaceView === 'list'">
           <EducoderCourses v-if="selectedAccount?.platform === 'educoder'" :key="selectedAccount.id" :account="selectedAccount" @changed="loadAssignments" />
           <div class="assignment-tools">
-            <label class="search-field"><Search :size="14" /><input v-model="assignmentQuery" aria-label="搜索作业" placeholder="搜索作业、课程"><button v-if="assignmentQuery" type="button" class="icon-button" aria-label="清除作业搜索" @click="assignmentQuery = ''"><X :size="13" /></button></label>
+            <SearchField v-model="assignmentQuery" label="搜索作业" placeholder="搜索作业、课程" clear-label="清除作业搜索" />
             <div class="assignment-filter-row"><Tabs v-model="assignmentFilter" :items="assignmentFilterItems" label="作业筛选" /><label class="sort-control"><ArrowDownUp :size="13" /><select v-model="assignmentSort" aria-label="作业排序"><option value="course">按课程</option><option value="title">按名称</option></select></label></div>
           </div>
           <div
@@ -2522,30 +2635,41 @@ onUnmounted(() => {
               </p>
             </details>
           </div>
-          <div v-if="assignmentFilter === 'processable' && (filteredAssignments.length || selectedCount)" class="selection-toolbar">
+          <div v-if="assignmentFilter === 'processable' && (filteredAssignments.length || selectedCount || previousSelection.length)" class="selection-toolbar">
             <label>
               <ChoiceInput
                 :checked="allFilteredSelected"
-                  :disabled="!selectableAssignments.length"
+                :indeterminate="visibleSelection.length > 0 && !allFilteredSelected"
+                :disabled="batchCreating || !selectableAssignments.length"
                 @change="toggleSelectAllAssignments" />
-              <span>全选</span>
+              <span>全选当前列表</span>
             </label>
-            <span>{{ selectedCount ? `已选 ${selectedCount}` : `${filteredAssignments.length} 个作业` }}</span>
-            <button v-if="selectedCount" type="button" class="text-button" @click="selectedAssignmentIds = []">清除</button>
+            <span role="status">{{ selectedCount ? `已选 ${selectedCount}` : `${filteredAssignments.length} 个作业` }}</span>
+            <button v-if="selectedCount" type="button" class="text-button" :disabled="batchCreating" @click="clearSelection()">清除选择</button>
+            <button v-if="previousSelection.length" type="button" class="text-button" @click="undoSelection"><Undo2 :size="14" />撤销清除</button>
+            <span v-if="hiddenCount" class="hidden-selection" role="status">有 {{ hiddenCount }} 项不在当前列表
+              <button class="text-button" type="button" :disabled="batchCreating" @click="clearSelection(true)">移出隐藏项</button>
+            </span>
             <button
               class="button dark"
               type="button"
-              :disabled="batchCreating || selectedAssignmentIds.length === 0"
+              :disabled="!canStartAssignments || !selectedCount || !!hiddenCount"
               @click="createBatchJobs"
             >
               <Play :size="14" aria-hidden="true" />{{ batchCreating ? "批量创建中..." : "批量执行" }}
             </button>
           </div>
           <details v-if="batchFailures.length" class="batch-failures"><summary><CircleAlert :size="14" />{{ batchFailures.length }} 个任务创建失败</summary><p v-for="failure in batchFailures" :key="failure.id"><strong>{{ failure.title }}</strong>{{ failure.error }}</p></details>
-          <div v-if="groupedAssignments.length === 0" class="empty-state">
+          <div v-if="assignmentLoadError" class="sync-warning" role="alert">
+            <CircleAlert :size="16" /><span>作业列表更新失败。{{ assignmentLoadError }}</span>
+            <button type="button" class="text-button" @click="loadAssignments({ fresh: true })">重新加载</button>
+          </div>
+          <div v-else-if="assignmentLoading && !assignments.length" class="empty-state" role="status"><LoaderCircle class="spinning" :size="24" />正在读取作业</div>
+          <div v-else-if="groupedAssignments.length === 0" class="empty-state">
             <ClipboardList :size="28" :stroke-width="1.4" aria-hidden="true" />
-            <h3>{{ assignmentQuery ? '没有匹配的作业' : assignmentFilter === 'unprocessable' ? '暂无不可处理作业' : '暂无可处理作业' }}</h3>
+            <h3>{{ !selectedAccount ? '还没有作业账号' : assignmentQuery.trim() ? '没有匹配的作业' : collecting ? '正在采集作业' : assignmentFilter === 'unprocessable' ? '暂无不可处理作业' : '暂无可处理作业' }}</h3>
             <button v-if="assignmentQuery" type="button" class="button light" @click="assignmentQuery = ''">清除搜索</button>
+            <button v-else-if="selectedSemester" class="button light" type="button" @click="selectedSemester = ''">查看全部学期</button>
             <p v-if="assignmentEmptyDescription()">{{ assignmentEmptyDescription() }}</p>
             <button
               v-if="selectedAccount && selectedAccount.status !== 'ready'"
@@ -2555,7 +2679,7 @@ onUnmounted(() => {
             ><LogIn :size="14" aria-hidden="true" />前往授权</button>
             <button v-else-if="!selectedAccount" class="button light" type="button" @click="activePage = 'platforms'"><Plus :size="14" />添加平台账号</button>
             <button
-              v-else-if="selectedAccount && !collecting"
+              v-else-if="selectedAccount && !collecting && !assignmentQuery.trim() && !selectedSemester"
               class="button light"
               type="button"
               @click="collectAssignments"
@@ -2580,7 +2704,8 @@ onUnmounted(() => {
               <label v-if="directlyAnswerable(assignment)" class="assignment-select">
                 <ChoiceInput
                   :checked="selectedAssignmentIds.includes(assignment.id)"
-                  :disabled="!directlyAnswerable(assignment)"
+                  :aria-label="'选择作业：' + assignment.title"
+                  :disabled="batchCreating || !directlyAnswerable(assignment)"
                   @change="toggleAssignmentSelection(assignment.id)" />
               </label>
               <div class="assignment-copy">
@@ -2621,11 +2746,11 @@ onUnmounted(() => {
                   v-if="directlyAnswerable(assignment)"
                   class="button light assignment-start"
                   type="button"
-                  :disabled="busy"
+                  :disabled="assignmentJobLabel(assignment.id) !== '查看任务' && !canStartAssignments"
                   @click="startAssignmentJob(assignment)"
                 >
                   <component :is="assignmentJobLabel(assignment.id) === '重试' ? RotateCcw : assignmentJobLabel(assignment.id) === '查看任务' ? ClipboardList : Play" :size="13" aria-hidden="true" />
-                  {{ assignmentJobLabel(assignment.id) }}
+                  {{ creatingForAccount === assignment.id ? '创建中…' : assignmentJobLabel(assignment.id) }}
                 </button>
               </div>
             </article>
@@ -2804,7 +2929,7 @@ onUnmounted(() => {
         </aside>
       </main>
 
-      <LearningWorkspace v-else-if="activePage === 'learning'" key="learning" :accounts="learningAccounts" :initial-course-id="learningCourseId" v-model:account-id="selectedAccountId" @refresh="refreshTaskOverview" @result="openLearningResult" @platforms="activePage = 'platforms'" />
+      <LearningWorkspace v-else-if="activePage === 'learning'" key="learning" :accounts="learningAccounts" :initial-course-id="learningCourseId" v-model:account-id="selectedAccountId" @refresh="refreshTaskOverview" @result="openLearningResult" @platforms="id => id ? goToAccount(id) : goToPage('platforms')" />
 
       <main v-else-if="activePage === 'connectors'" key="connectors" class="settings-page">
         <div class="page-heading">

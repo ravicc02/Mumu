@@ -46,7 +46,7 @@ class DatabaseTests(unittest.TestCase):
                 "title": "实验一",
                 "status": "unfinished",
                 "submittable": True,
-                "deadlineText": "11-01 至 11-30",
+                "deadlineText": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(timespec="minutes"),
                 "taskUrl": "https://example.test/job/1",
                 "workId": "work-1",
             },

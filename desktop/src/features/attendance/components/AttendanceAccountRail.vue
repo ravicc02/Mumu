@@ -32,7 +32,8 @@ const groupCount = accountId => (
         <AccountAvatar :account="account" :size="32" />
         <div class="attendance-account-copy">
           <strong>{{ account.name }}</strong>
-          <small v-if="notes[account.id] || account.status !== 'ready'">{{ notes[account.id] || '待授权' }}</small>
+          <small v-if="notes[account.id]">{{ notes[account.id] }}</small>
+          <button v-if="account.status !== 'ready'" class="text-button" type="button" :aria-label="'授权账号：' + account.name" @click="emit('authorize', account.id)">前往授权</button>
           <div class="attendance-profile-badges">
             <span v-if="groupCount(account.id)">{{ groupCount(account.id) }} 个分组</span>
             <span v-if="profiles[account.id]?.photo"><Image :size="11" />拍照素材</span>

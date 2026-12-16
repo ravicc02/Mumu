@@ -1,6 +1,7 @@
 <script setup>
 import { computed, defineAsyncComponent, ref, watch } from "vue";
-import { ArrowUpRight, BookOpen, Check, ClipboardList, Ellipsis, Layers3, LogIn, Search, Trash2 } from "@lucide/vue";
+import { ArrowUpRight, BookOpen, Check, ClipboardList, Ellipsis, Layers3, LogIn, Trash2 } from "@lucide/vue";
+import SearchField from "../../../shared/controls/SearchField.vue";
 import PlatformLogo from "./PlatformLogo.vue";
 import AccountAvatar from "../../accounts/components/AccountAvatar.vue";
 import PlatformCapabilities from "./PlatformCapabilities.vue";
@@ -72,13 +73,13 @@ watch(() => props.modelValue, () => { query.value = ""; filter.value = "all"; vi
       <section class="platform-record-panel" aria-label="授权记录">
       <div class="platform-account-tools">
         <div class="platform-record-title"><h2>授权记录</h2><span class="count">{{ records.length }}</span><span v-if="pendingCount" class="platform-pending-hint">{{ pendingCount }} 个待处理</span></div>
-        <div class="platform-record-filters"><Tabs v-model="filter" :items="tabs" label="授权状态" /><label class="search-field"><Search :size="14" /><input v-model="query" placeholder="搜索账号" aria-label="搜索平台账号"></label></div>
+        <div class="platform-record-filters"><Tabs v-model="filter" :items="tabs" label="授权状态" /><SearchField v-model="query" label="搜索平台账号" placeholder="搜索账号" /></div>
       </div>
       <div class="platform-records">
         <table v-if="filtered.length" class="platform-account-table">
           <thead><tr><th scope="col">账号</th><th scope="col">授权状态</th><th scope="col">最近授权</th><th scope="col">操作</th></tr></thead>
           <tbody><tr v-for="account in filtered" :key="account.id" :data-account-id="account.id" :class="{ selected: account.id === selectedAccountId }">
-            <td><div class="platform-record-name"><AccountAvatar :account="account" /><strong>{{ account.name }}</strong></div></td>
+            <td><div class="platform-record-name"><AccountAvatar :account="account" /><strong :title="account.name">{{ account.name }}</strong></div></td>
             <td><StatusBadge :status="badgeStatus(account)" :label="label(account.status)" size="sm" /><p v-if="account.last_login_error" class="platform-auth-error">{{ account.last_login_error }}</p></td>
             <td><time :datetime="account.last_login_at || undefined">{{ date(account.last_login_at) }}</time></td>
             <td><div class="platform-record-actions">

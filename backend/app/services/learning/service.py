@@ -300,8 +300,12 @@ class LearningService:
                 courses = self.store.upsert_courses(account_id, discovery, year)
                 return {'courses': courses, 'count': len(courses), 'fallback': False}
             except RuntimeError as error:
+                # 授权失效时仅更新为登录失效（会拦住任务执行），且只在授权未被重新刷新时写入，
+                # 避免旧快照的失败把刚完成的新授权覆盖掉。
                 if "登录" in str(error) or "Cookie" in str(error):
-                    self._database().update_account(account_id, status="login_error", last_login_error=str(error)[:500])
+                    latest = self._database().get_account(account_id)
+                    if latest.get("last_login_at") == account.get("last_login_at"):
+                        self._database().update_account(account_id, status="login_error", last_login_error=str(error)[:500])
                 raise
             finally:
                 await browser.close()

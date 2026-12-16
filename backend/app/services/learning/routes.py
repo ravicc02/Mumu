@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from ..platforms.catalog import CATALOG, platform_spec, platform_url, require_business
 from ..runtime.stream import serve_browser
+from ..accounts.concurrency import KIND_LEARNING_COLLECTION
 
 
 class CreateLearningRun(BaseModel):
@@ -52,7 +53,7 @@ def learning_router(service, guard_collection, guard_start, collection_lock):
     @router.post("/accounts/{account_id}/collect")
     async def collect(account_id: str, academic_year: int = 2026):
         learning_account(account_id)
-        guard_collection(account_id)
+        guard_collection(account_id, kind=KIND_LEARNING_COLLECTION)
         if academic_year != 0 and not 2000 <= academic_year <= 2100: raise HTTPException(422, "开课年份无效")
         try:
             account = service._database().get_account(account_id)

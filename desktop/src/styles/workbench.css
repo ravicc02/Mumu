@@ -703,6 +703,7 @@ select:disabled { background: var(--surface-muted); opacity: .6; cursor: not-all
   transition: stroke-dashoffset 260ms var(--ease);
 }
 
+.choice-native:indeterminate + .choice-box,
 .choice-native:checked + .choice-box {
   border-color: var(--accent);
   background: var(--accent);

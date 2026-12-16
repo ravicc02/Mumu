@@ -54,6 +54,7 @@ from .product import PRODUCT_NAME
 from .services.platforms import platform_registry
 from .services.platforms.catalog import platform_spec, platform_url, require_business
 from .services.accounts import auth as platform_auth
+from .services.accounts import concurrency
 from .services.runtime.profile_cache import prune_accounts
 from .services.tasks.runner import (
     capture_job_snapshot,
@@ -157,7 +158,6 @@ def job_payload(job: dict[str, Any]) -> dict[str, Any]:
     return next((item for item in all_jobs if item["id"] == job["id"]), job_browser_state(job))
 
 
-_collection_locks: dict[str, asyncio.Lock] = {}
 _scheduled_collection_tasks: dict[str, asyncio.Task] = {}
 _assignment_group_scan_tasks: dict[str, asyncio.Task] = {}
 # 单次采集的整体上限。超过后中止，避免浏览器通道卡住时占用账号与采集锁。
@@ -165,12 +165,12 @@ COLLECTION_TIMEOUT_SECONDS = 600
 GROUP_COLLECTION_MAX_AGE_SECONDS = 300
 
 
-def collection_lock(account_id: str) -> asyncio.Lock:
-    lock = _collection_locks.get(account_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _collection_locks[account_id] = lock
-    return lock
+def assignment_collection_lock(account_id: str) -> asyncio.Lock:
+    return concurrency.collection_lock(concurrency.KIND_ASSIGNMENT_COLLECTION, account_id)
+
+
+def learning_collection_lock(account_id: str) -> asyncio.Lock:
+    return concurrency.collection_lock(concurrency.KIND_LEARNING_COLLECTION, account_id)
 
 
 def collection_due(account: dict[str, Any]) -> bool:
@@ -209,7 +209,7 @@ async def schedule_due_collections() -> None:
         if (not platform_spec(account["platform"])["assignments"]
                 or account["id"] in _scheduled_collection_tasks or account["status"] != "ready"
                 or not collection_due(account)
-                or collection_lock(account["id"]).locked()
+                or concurrency.collection_busy(concurrency.KIND_ASSIGNMENT_COLLECTION, account["id"])
                 or platform_login_in_progress(account["id"])
                 or attendance_service.active(account["id"])):
             continue
@@ -454,7 +454,7 @@ app.include_router(attendance_router(attendance_service, attendance_gateway, lam
     database, activity['account_id'], task_id='attendance-'+activity['id'],
     target_url='https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/preSign?activeId='+activity['upstream_id']+'&courseId='+activity['course_id']+'&classId='+activity['class_id'])))
 from .services.educoder.routes import router as educoder_router
-app.include_router(educoder_router(lambda: database, lambda identifier: ensure_collection_available(identifier), collection_lock))
+app.include_router(educoder_router(lambda: database, lambda identifier: ensure_collection_available(identifier, kind=concurrency.KIND_ASSIGNMENT_COLLECTION), assignment_collection_lock))
 install_request_diagnostics(app, lambda: database, lambda: effective_settings())
 app.add_middleware(
     CORSMiddleware,
@@ -639,11 +639,29 @@ def get_model_config() -> dict[str, Any]:
             "queue_limit": provider.queue_limit,
             "cooldown_seconds": provider.cooldown_seconds,
         }
+    # 没有用户保存的模型配置时：仅当开发者显式通过 OPENAI_BASE_URL 等环境变量
+    # 提供了地址时，才沿用该显式配置；否则返回真实空态，绝不凭内置默认值合成
+    # 供应商、地址或模型。官方版强制 OPENAI_* 为空，因此不会吸入开发机配置。
+    if settings.openai_base_url:
+        return {
+            "provider_name": "ssh" if "sshzyu" in settings.openai_base_url else "custom",
+            "base_url": settings.openai_base_url,
+            "api_key": settings.openai_api_key,
+            "models": [settings.openai_model] if settings.openai_model else [],
+            "reasoning_effort": settings.reasoning_effort,
+            "roles": {},
+            "capabilities": {},
+            "max_concurrency": 2,
+            "requests_per_minute": 30,
+            "tokens_per_minute": 0,
+            "queue_limit": 50,
+            "cooldown_seconds": 30,
+        }
     return {
-        "provider_name": "ssh" if "sshzyu" in settings.openai_base_url else "custom",
-        "base_url": settings.openai_base_url,
-        "api_key": settings.openai_api_key,
-        "models": [settings.openai_model],
+        "provider_name": "",
+        "base_url": "",
+        "api_key": "",
+        "models": [],
         "reasoning_effort": settings.reasoning_effort,
         "roles": {},
         "capabilities": {},
@@ -660,6 +678,8 @@ def model_providers_view() -> list[dict[str, Any]]:
     data_settings = getattr(database, "settings", settings)
     agent_config = load_agent_model_config(database, data_settings)
     if not agent_config:
+        if not settings.openai_base_url:
+            return []
         return [
             {
                 "id": "default",
@@ -667,7 +687,7 @@ def model_providers_view() -> list[dict[str, Any]]:
                 "base_url": settings.openai_base_url,
                 "api_format": "openai",
                 "use_responses_api": False,
-                "models": [settings.openai_model],
+                "models": [settings.openai_model] if settings.openai_model else [],
                 "api_key_configured": bool(settings.openai_api_key),
                 "default": True,
                 "enabled": True,
@@ -780,16 +800,24 @@ def platform_login_in_progress(account_id):
 def ensure_profile_available(account_id: str) -> None:
     if platform_login_in_progress(account_id):
         raise HTTPException(409, "该账号正在授权，请先完成登录")
-    if collection_lock(account_id).locked():
+    if concurrency.any_collection_busy(account_id):
         raise HTTPException(409, "该账号正在采集，请等待采集结束")
 
 
-def ensure_collection_available(account_id: str) -> None:
+def ensure_collection_available(account_id: str, *, kind: str | None = None) -> None:
+    """Guard a collection launch.
+
+    ``kind`` selects which collection lock is checked/prevented from double
+    running.  Without ``kind`` (account-level operations such as delete/login/
+    refresh-session/data maintenance) any in-flight collection of the same
+    account blocks, because those paths rebuild the shared authorization.
+    """
     if attendance_service.active(account_id):
         raise HTTPException(409, '该账号正在采集或执行签到，请先在签到页面停止操作')
     if platform_login_in_progress(account_id):
         raise HTTPException(status_code=409, detail="该账号正在授权，请先完成或关闭登录浏览器")
-    if collection_lock(account_id).locked():
+    busy = concurrency.collection_busy(kind, account_id) if kind else concurrency.any_collection_busy(account_id)
+    if busy:
         raise HTTPException(status_code=409, detail="该账号正在采集，请等待采集结束")
 
 
@@ -931,7 +959,7 @@ def _ensure_data_idle() -> None:
             raise HTTPException(409, "存在运行中的网课任务，请先停止网课任务")
         if attendance_service.active(account_id):
             raise HTTPException(409, "存在运行中的签到或采集，请先停止相关操作")
-        if collection_lock(account_id).locked():
+        if concurrency.any_collection_busy(str(account["id"])):
             raise HTTPException(409, "存在运行中的采集，请等待采集结束")
         if platform_login_in_progress(account_id):
             raise HTTPException(409, "存在进行中的账号授权，请先完成或关闭授权窗口")
@@ -1832,8 +1860,8 @@ async def perform_collection(
     *,
     scheduled: bool = False,
 ) -> dict[str, Any]:
-    ensure_collection_available(account_id)
-    async with collection_lock(account_id):
+    ensure_collection_available(account_id, kind=concurrency.KIND_ASSIGNMENT_COLLECTION)
+    async with assignment_collection_lock(account_id):
         return await _perform_collection_locked(account_id, academic_year, scheduled=scheduled)
 
 
@@ -2722,7 +2750,7 @@ def ensure_learning_start(account_id: str) -> None:
     if platform_login_in_progress(account_id): raise RuntimeError("该账号正在授权，请先完成登录")
 
 
-app.include_router(learning_router(learning_service, ensure_collection_available, ensure_learning_start, collection_lock))
+app.include_router(learning_router(learning_service, ensure_collection_available, ensure_learning_start, learning_collection_lock))
 
 
 @app.post("/api/notifications/test")

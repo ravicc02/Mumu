@@ -44,7 +44,7 @@ import { readCurrentAttendanceLocation } from '../lib/location.js';
 import AttendanceAccountRail from './AttendanceAccountRail.vue';
 
 const props = defineProps({ accounts: { type: Array, default: () => [] } });
-const emit = defineEmits(['authorize']);
+const emit = defineEmits(['authorize', 'domain']);
 const accounts = computed(() => accountsForBusiness(props.accounts, 'attendance'));
 const readyAccounts = computed(() => accounts.value.filter(account => account.status === 'ready'));
 const tab = ref('links');
@@ -57,6 +57,7 @@ const globalLocation = ref(null);
 const selection = ref({ type: '', id: '' });
 const loading = ref(true);
 const refreshing = ref(false);
+const groupFailures = ref([]);
 const error = ref('');
 const message = ref('');
 const autoFeedback = ref({ kind: '', message: '' });
@@ -258,12 +259,16 @@ async function refresh(forceConfiguration = false) {
         catch { return [account.id, profiles.value[account.id] || {}]; }
       })),
     ]) : null;
-    const [links, autos] = await Promise.all([
-      api.attendanceQrGroups().catch(() => qrGroups.value),
-      api.attendanceAutoGroups().catch(() => autoGroups.value),
-    ]);
+    const results = await Promise.allSettled([api.attendanceQrGroups(), api.attendanceAutoGroups()]);
     const configuration = configurationPromise ? await configurationPromise : null;
     if (disposed) return;
+    const failures = [];
+    const [links, autos] = results.map((result, index) => {
+      if (result.status === 'fulfilled' && Array.isArray(result.value)) return result.value;
+      failures.push(index === 0 ? '扫码链接' : '自动签到分组');
+      return index === 0 ? qrGroups.value : autoGroups.value;
+    });
+    groupFailures.value = failures;
     qrGroups.value = links;
     autoGroups.value = autos;
     if (configuration) {
@@ -623,7 +628,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
   <main class="attendance-workspace">
     <AttendanceAccountRail
       :accounts="accounts" :notes="{}" :qr-groups="qrGroups" :auto-groups="autoGroups" :profiles="profiles"
-      @configure-assets="openAssets" @authorize="emit('authorize')"
+      @configure-assets="openAssets" @authorize="emit('authorize', $event)"
     />
 
     <section class="attendance-center attendance-config-center">
@@ -640,22 +645,26 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
       <p v-if="error" class="attendance-feedback error" role="alert"><CircleAlert :size="15" />{{ error }}</p>
       <p v-if="message" class="attendance-feedback success" role="status"><CheckCheck :size="15" />{{ message }}</p>
       <p v-if="autoFeedback.message" class="attendance-feedback" :class="autoFeedback.kind" role="status"><CircleAlert v-if="autoFeedback.kind === 'error'" :size="15" /><CheckCheck v-else :size="15" />{{ autoFeedback.message }}</p>
-      <div v-if="loading" class="attendance-config-loading"><LoaderCircle :size="18" class="spin" />正在读取签到配置</div>
+      <div v-if="groupFailures.length" class="sync-warning" role="status">
+        <span>{{ groupFailures.join('、') }}未能更新，已有记录可能过期。</span>
+        <button class="text-button" type="button" :disabled="refreshing" @click="refresh(true)">{{ refreshing ? '更新中…' : '重新加载' }}</button>
+      </div>
+      <div v-if="loading" class="attendance-config-loading" role="status"><LoaderCircle :size="18" class="spin" />正在读取签到配置</div>
 
       <template v-else-if="tab === 'links'">
-        <div v-if="!relayReady" class="attendance-config-warning"><CircleAlert :size="16" /><span>尚未配置扫码域名，请先在“设置 > 签到域名”中连接中继服务。</span></div>
+        <div v-if="!relayReady" class="attendance-config-warning"><CircleAlert :size="16" /><span>尚未配置扫码域名</span><button class="text-button" type="button" @click="emit('domain')">打开签到域名设置</button></div>
         <section class="attendance-config-section">
           <header><div><h2>扫码链接</h2><span>{{ activeLinks.length }} 个可用</span></div></header>
           <div class="attendance-config-list">
             <article v-for="group in activeLinks" :key="group.id" :class="{ active: selection.type === 'link' && selection.id === group.id }" @click="selectGroup('link', group.id)">
               <span class="attendance-config-icon"><Link :size="17" /></span>
-              <div><strong>{{ group.name }}</strong><small>{{ group.participants.map(account => account.name).join('、') }}</small></div>
+              <div><button class="attendance-select-group" type="button" :aria-pressed="selection.type === 'link' && selection.id === group.id" @click.stop="selectGroup('link', group.id)">{{ group.name }}</button><small>{{ group.participants.map(account => account.name).join('、') }}</small></div>
               <span class="attendance-status" :class="group.last_status">{{ groupStatus(group) }}</span>
               <button class="icon-button" type="button" title="复制链接" aria-label="复制签到链接" @click.stop="copy(group.url)"><Copy :size="15" /></button>
               <button class="icon-button" type="button" title="重命名" aria-label="重命名签到链接" @click.stop="openLinkDialog(group)"><Pencil :size="15" /></button>
               <button class="icon-button danger-text" type="button" title="撤销" aria-label="撤销签到链接" @click.stop="revokeLink(group)"><Trash2 :size="15" /></button>
             </article>
-            <div v-if="!activeLinks.length" class="attendance-config-empty"><Link :size="28" /><strong>还没有扫码链接</strong><button class="button light" type="button" :disabled="!readyAccounts.length" @click="openLinkDialog()">创建链接</button></div>
+            <div v-if="!activeLinks.length && !groupFailures.includes('扫码链接')" class="attendance-config-empty"><Link :size="28" /><strong>还没有扫码链接</strong><button class="button light" type="button" :disabled="!readyAccounts.length" @click="openLinkDialog()">创建链接</button></div>
           </div>
         </section>
       </template>
@@ -671,13 +680,13 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
           <div class="attendance-config-list">
             <article v-for="group in autoGroups" :key="group.id" :class="{ active: selection.type === 'auto' && selection.id === group.id }" @click="selectGroup('auto', group.id)">
               <span class="attendance-config-icon"><Clock3 :size="17" /></span>
-              <div><strong>{{ group.name }}</strong><small>{{ group.participants.map(account => account.name).join('、') }}</small></div>
+              <div><button class="attendance-select-group" type="button" :aria-pressed="selection.type === 'auto' && selection.id === group.id" @click.stop="selectGroup('auto', group.id)">{{ group.name }}</button><small>{{ group.participants.map(account => account.name).join('、') }}</small></div>
               <span class="attendance-status" :class="autoStatusClass(group)">{{ busy === 'auto-scan:' + group.id ? '检测中' : autoStatus(group) }}</span>
               <button class="icon-button" type="button" :title="autoAllCooling(group) ? '所有账号限流冷却中' : autoAllBudgetExhausted(group, 'scan') ? '所有账号扫描额度已用完' : '立即检测'" aria-label="立即检测自动签到分组" :disabled="autoAllCooling(group) || autoAllBudgetExhausted(group, 'scan') || busy === 'auto-scan:' + group.id" @click.stop="scanAuto(group)"><LoaderCircle v-if="busy === 'auto-scan:' + group.id" :size="15" class="spin" /><RefreshCw v-else :size="15" /></button>
               <button class="icon-button" type="button" title="编辑" aria-label="编辑自动签到分组" @click.stop="openAutoDialog(group)"><Pencil :size="15" /></button>
               <button class="icon-button danger-text" type="button" title="删除" aria-label="删除自动签到分组" @click.stop="deleteAuto(group)"><Trash2 :size="15" /></button>
             </article>
-            <div v-if="!autoGroups.length" class="attendance-config-empty"><Clock3 :size="28" /><strong>还没有自动签到分组</strong><button class="button light" type="button" :disabled="!readyAccounts.length" @click="openAutoDialog()">创建分组</button></div>
+            <div v-if="!autoGroups.length && !groupFailures.includes('自动签到分组')" class="attendance-config-empty"><Clock3 :size="28" /><strong>还没有自动签到分组</strong><button class="button light" type="button" :disabled="!readyAccounts.length" @click="openAutoDialog()">创建分组</button></div>
           </div>
         </section>
       </template>
