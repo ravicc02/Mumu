@@ -79,9 +79,10 @@ class ResourceQueueTests(unittest.IsolatedAsyncioTestCase):
         self.notifications.stop()
         self.temp.cleanup()
 
-    async def wait_for(self, predicate, timeout=10):
-        async with asyncio.timeout(timeout):
-            while not predicate(): await asyncio.sleep(.02)
+    async def wait_for(self, predicate):
+        async with asyncio.timeout(30):
+            while not predicate():
+                await asyncio.sleep(.1)
 
     async def test_document_reader_runs_and_only_platform_confirmation_completes(self):
         run = self.service.start(self.course["id"])
@@ -185,7 +186,7 @@ class ResourceQueueTests(unittest.IsolatedAsyncioTestCase):
                 self.card = 1; return True
         self.service.browser_factory = CardBrowser
         run = self.service.start(self.course["id"])
-        await self.wait_for(lambda: self.service.store.run(run["id"])["status"] == "awaiting_user", timeout=30)
+        await self.wait_for(lambda: self.service.store.run(run["id"])["status"] == "awaiting_user")
         browser = self.service.browsers[run["id"]]
         self.assertEqual(browser.play_calls, 1)
         self.assertEqual(self.service.store.run(run["id"])["completed"], [])

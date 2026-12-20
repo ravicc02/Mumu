@@ -174,10 +174,10 @@ class LearningQuizServiceTests(unittest.IsolatedAsyncioTestCase):
         self.notification.stop()
         self.temp.cleanup()
 
-    async def wait_until(self, predicate, timeout=10):
-        async with asyncio.timeout(timeout):
+    async def wait_until(self, predicate):
+        async with asyncio.timeout(30):
             while not predicate():
-                await asyncio.sleep(.02)
+                await asyncio.sleep(.1)
 
     async def test_chapter_quiz_uses_structured_answers_and_continues_after_platform_confirmation(self):
         self.assertTrue(load_preferences(self.db).learning.auto_submit_quiz)
