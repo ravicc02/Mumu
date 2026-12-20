@@ -98,7 +98,7 @@ class LearningStore:
                     WHERE account_id=? AND upstream_id=? AND class_id=?""",
                     [(account_id, course_id, class_id) for course_id, class_id in unavailable])
             if replace and (identifiers or unavailable):
-                scope = " AND academic_year=?" if year and not fallback else ""
+                scope = " AND academic_year IN (?,0)" if year and not fallback else ""
                 scope_args = (year,) if scope else ()
                 omitted = " AND id NOT IN (" + ','.join('?' for _ in identifiers) + ")" if identifiers else ""
                 connection.execute(f"UPDATE learning_courses SET active=0 WHERE account_id=?{scope}{omitted}",
@@ -113,8 +113,9 @@ class LearningStore:
         with self.database.connect() as connection:
             base_query = "SELECT * FROM learning_courses WHERE account_id=? AND active=1"
             if year:
-                rows = connection.execute(base_query + " AND academic_year=? ORDER BY name", (account_id, year)).fetchall()
-                if rows or not connection.execute(
+                rows = connection.execute(base_query + " AND academic_year IN (?,0) ORDER BY name", (account_id, year)).fetchall()
+                # Only a dated match supersedes a previous full-list fallback.
+                if any(row["academic_year"] == year for row in rows) or not connection.execute(
                     "SELECT 1 FROM learning_collection_fallbacks WHERE account_id=? AND requested_year=?", (account_id, year)
                 ).fetchone():
                     return [self._course(dict(row)) for row in rows]

@@ -28,7 +28,9 @@ class ChaoxingCourseSelectionTests(unittest.IsolatedAsyncioTestCase):
         exact = select_courses(courses, 2026, allow_fallback=True)
         self.assertEqual([item['classId'] for item in exact.courses], ['1'])
         self.assertFalse(exact.fallback)
-        fallback = select_courses(courses, 2027, allow_fallback=True)
+        learning = select_courses(courses, 2026, allow_fallback=True, include_unknown_year=True)
+        self.assertEqual([item['classId'] for item in learning.courses], ['1', '2', '5'])
+        fallback = select_courses(courses, 2027, allow_fallback=True, include_unknown_year=True)
         self.assertTrue(fallback.fallback)
         self.assertEqual([(item['classId'], item['academicYear']) for item in fallback.courses],
                          [('1', 2026), ('2', 0), ('3', 2025), ('5', 0)])
@@ -36,11 +38,30 @@ class ChaoxingCourseSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(select_courses(courses, 0, allow_fallback=True).courses, fallback.courses)
         self.assertEqual(select_courses(courses, 2027, allow_fallback=False).courses, [])
 
+    def test_year_filter_includes_unknown_year_courses_alongside_exact_matches(self):
+        source = [
+            {**course('current', start='2026-02-01'), 'academicYear': 2026},
+            {**course('unknown'), 'academicYear': 0},
+            {**course('other-year', start='2025-02-01'), 'academicYear': 2025},
+            {**course('ended-unknown', ended=True), 'academicYear': 0},
+        ]
+
+        selection = select_courses(source, 2026, allow_fallback=True, include_unknown_year=True)
+
+        self.assertEqual([item['classId'] for item in selection.courses], ['current', 'unknown'])
+        self.assertFalse(selection.fallback)
+        strict = select_courses(source, 2026, allow_fallback=False)
+        self.assertEqual([item['classId'] for item in strict.courses], ['current'])
+        self.assertFalse(strict.fallback)
+
     async def test_unverified_membership_rejects_broadening(self):
         response = SimpleNamespace(ok=False, status=503)
         context = SimpleNamespace(request=SimpleNamespace(get=AsyncMock(return_value=response)))
         with self.assertRaisesRegex(RuntimeError, '无法读取课程日期'):
             await select_student_courses(context, [course('1')], 2026, allow_fallback=True)
+        with self.assertRaisesRegex(RuntimeError, '无法读取课程日期'):
+            await select_student_courses(context, [course('1', start='2026-01-01'), course('2')],
+                                         2026, allow_fallback=True, include_unknown_year=True)
         exact = await select_student_courses(context, [course('1', start='2026-01-01')], 2026, allow_fallback=True)
         self.assertFalse(exact.fallback)
         self.assertFalse(exact.membership_verified)
@@ -54,12 +75,14 @@ class ChaoxingCourseSelectionTests(unittest.IsolatedAsyncioTestCase):
             account_id = database.create_account('fixture', 'chaoxing', settings)['id']
             store = LearningStore(database)
             store.initialize()
-            first = store.upsert_courses(account_id, [{**course('1'), 'academicYear': 2025},
-                                                       {**course('2'), 'academicYear': 0}], 2026, fallback=True)
+            available = [{**course('1'), 'academicYear': 2025}, {**course('2'), 'academicYear': 0}]
+            first = store.upsert_courses(account_id, available, 2026, fallback=True)
             by_class = {row['class_id']: row for row in first}
             self.assertEqual(set(by_class), {'1', '2'})
             self.assertEqual(LearningStore(database).courses(account_id, 2026), first)
-            self.assertEqual([row['class_id'] for row in store.courses(account_id, 2025)], ['1'])
+            self.assertEqual({row['class_id'] for row in store.courses(account_id, 2025)}, {'1', '2'})
+            store.upsert_courses(account_id, [*available, {**course('3'), 'academicYear': 2026}], 0)
+            self.assertEqual({row['class_id'] for row in store.courses(account_id, 2026)}, {'2', '3'})
             second = store.upsert_courses(account_id, [{**course('2'), 'academicYear': 2026}], 2026,
                                           unavailable=(('10', '1'),))
             self.assertEqual(second[0]['id'], by_class['2']['id'])
@@ -80,3 +103,25 @@ class ChaoxingCourseSelectionTests(unittest.IsolatedAsyncioTestCase):
             store.upsert_courses(account_id, [{**course('1'), 'academicYear': 2025}], 2026, fallback=True)
             self.assertEqual(store.upsert_courses(account_id, [], 2026, fallback=True, unavailable=(('10', '1'),)), [])
             self.assertEqual(store.courses(account_id, 0), [])
+
+    def test_recollection_deactivates_unknown_year_course_missing_from_verified_scan(self):
+        with tempfile.TemporaryDirectory() as data_root:
+            settings = Settings(data_root=Path(data_root))
+            settings.ensure_directories()
+            database = Database(settings)
+            database.initialize()
+            account_id = database.create_account('fixture', 'chaoxing', settings)['id']
+            store = LearningStore(database)
+            store.initialize()
+            initial = store.upsert_courses(account_id, [
+                {**course('1'), 'academicYear': 2026},
+                {**course('2'), 'academicYear': 0},
+            ], 2026)
+            unknown = next(row for row in initial if row['class_id'] == '2')
+
+            refreshed = store.upsert_courses(account_id, [
+                {**course('1'), 'academicYear': 2026},
+            ], 2026)
+
+            self.assertEqual([row['class_id'] for row in refreshed], ['1'])
+            self.assertEqual(store.course(unknown['id'])['active'], 0)

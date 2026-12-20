@@ -139,7 +139,7 @@ class LearningBrowser:
         target = chaoxing._normalize_course_list_url(urljoin(url, frame["src"]))
         url, html = await chaoxing._fetch_student_course_list(self.page, target)
         selection = await chaoxing.select_student_courses(
-            self.context, chaoxing._parse_courses(html, url), year, allow_fallback=True)
+            self.context, chaoxing._parse_courses(html, url), year, allow_fallback=True, include_unknown_year=True)
         return CourseSelection(
             [{**course, 'semester': chaoxing._semester_for(course['startDate'])} for course in selection.courses],
             selection.fallback, selection.unavailable)

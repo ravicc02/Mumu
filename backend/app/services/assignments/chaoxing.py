@@ -445,10 +445,10 @@ def _parse_courses(html: str, base_url: str) -> list[dict[str, Any]]:
     return courses
 
 
-async def select_student_courses(context, student_courses, year, *, allow_fallback):
+async def select_student_courses(context, student_courses, year, *, allow_fallback, include_unknown_year=False):
     membership = await read_memberships(context.request) if student_courses else []
     courses = enrich_courses(student_courses, membership or [], today=datetime.now().date())
-    selection = select_courses(courses, year, allow_fallback=allow_fallback)
+    selection = select_courses(courses, year, allow_fallback=allow_fallback, include_unknown_year=include_unknown_year)
     require_courses(courses, selection, year, membership_verified=membership is not None)
     return replace(selection, membership_verified=membership is not None)
 

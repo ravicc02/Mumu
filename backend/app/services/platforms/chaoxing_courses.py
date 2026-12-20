@@ -15,15 +15,17 @@ class CourseSelection:
     membership_verified: bool = False
 
 
-def select_courses(courses, year, *, allow_fallback):
+def select_courses(courses, year, *, allow_fallback, include_unknown_year=False):
     available = [item for item in courses if not item['ended'] and not item.get('retired')]
     unavailable = tuple((item['courseId'], item['classId']) for item in courses if item['ended'] or item.get('retired'))
     if not year:
         return CourseSelection(available, unavailable=unavailable)
     matches = [item for item in available if item['academicYear'] == year]
-    if matches or not allow_fallback:
-        return CourseSelection(matches, unavailable=unavailable)
-    return CourseSelection(available, fallback=True, unavailable=unavailable)
+    if not matches and allow_fallback:
+        return CourseSelection(available, fallback=True, unavailable=unavailable)
+    if include_unknown_year:
+        matches.extend(item for item in available if item['academicYear'] == 0)
+    return CourseSelection(matches, unavailable=unavailable)
 
 
 def course_date(value):
@@ -68,8 +70,8 @@ async def read_memberships(request):
 def require_courses(courses, selection, year, *, membership_verified):
     if not courses:
         raise RuntimeError('该账号“我学的课”暂无可读取的课程')
-    all_courses = not year or selection.fallback
-    if all_courses and not membership_verified:
+    needs_membership = not year or selection.fallback or any(item['academicYear'] == 0 for item in selection.courses)
+    if needs_membership and not membership_verified:
         raise RuntimeError('暂时无法读取课程日期，已保留上次采集结果，请稍后重试')
-    if not selection.courses and not all_courses:
+    if not selection.courses and year and not selection.fallback:
         raise RuntimeError(f'已读取学生课程 {len(courses)} 门，没有符合条件的 {year} 年开课且未结束、未退课的课程')
