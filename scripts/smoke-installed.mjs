@@ -32,12 +32,12 @@ try {
   app = await _electron.launch({executablePath:executable,args:['--no-sandbox','--user-data-dir='+profileRoot],cwd:installRoot,
     env:{...process.env,MUMU_DATA:dataRoot},timeout:60000});
   const page = await app.firstWindow(); page.setDefaultTimeout(60000);
-  // The launch screen can still be absent while Vue is loading the workspace.
-  await page.waitForFunction(async () => {
-    const state = await window.desktopApi?.bootstrapState();
-    return state?.backendReady || state?.status === 'blocked' || state?.status === 'error';
-  }, undefined, {polling: 250});
-  const state = await page.evaluate(()=>window.desktopApi.bootstrapState());
+  // The first-run heading appears after both the main process and Vue have checked dependencies.
+  await page.getByRole('heading',{name:'连接模型服务',exact:true}).waitFor();
+  const state = await (await page.waitForFunction(async () => {
+    const snapshot = await window.desktopApi.bootstrapState();
+    return snapshot.status === 'ready' && snapshot.backendReady ? snapshot : false;
+  }, undefined, {polling: 250})).jsonValue();
   assert.equal(state.status,'ready'); assert.equal(state.backendReady,true);
   await page.locator('.launch-experience').waitFor({state:'hidden'});
   const authState = await page.evaluate(()=>window.desktopApi.auth.state());
@@ -50,7 +50,6 @@ try {
   backendPid = Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"Get-NetTCPConnection -LocalPort 8877 -State Listen | Select-Object -First 1 -ExpandProperty OwningProcess"],{encoding:'utf8'}).trim());
   await fs.mkdir(path.join(root,'.runtime/installed-smoke'),{recursive:true});
   await page.screenshot({path:path.join(root,'.runtime/installed-smoke/environment.png')});
-  await page.getByRole('heading',{name:'连接模型服务',exact:true}).waitFor();
   await page.getByRole('button',{name:'稍后配置',exact:true}).click();
   await page.getByRole('heading',{name:'授权学习平台',exact:true}).waitFor();
   assert.equal(await page.locator('.startup-platform').count(),7);
